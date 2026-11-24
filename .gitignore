@@ -1,1 +1,20 @@
+# Private planning notes
 docs/
+
+# Build output
+bin/
+
+# Local environment (copy .env.example to .env)
+.env
+
+# Test / coverage artifacts
+*.out
+coverage.*
+
+# Tooling output
+graphify-out/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
