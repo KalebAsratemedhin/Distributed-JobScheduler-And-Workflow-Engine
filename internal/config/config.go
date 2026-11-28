@@ -35,6 +35,9 @@ type Config struct {
 	// PollInterval is how long an idle worker waits before trying to claim again.
 	PollInterval time.Duration
 
+	// WorkerConcurrency is how many tasks one worker process runs at once.
+	WorkerConcurrency int
+
 	// LogLevel is one of debug, info, warn, error.
 	LogLevel string
 }
@@ -50,11 +53,18 @@ func Load() (Config, error) {
 		LeaseDuration:     getDuration("LEASE_DURATION", 30*time.Second, &errs),
 		HeartbeatInterval: getDuration("HEARTBEAT_INTERVAL", 10*time.Second, &errs),
 		PollInterval:      getDuration("POLL_INTERVAL", 500*time.Millisecond, &errs),
+		WorkerConcurrency: getInt("WORKER_CONCURRENCY", 4, &errs),
 		LogLevel:          getString("LOG_LEVEL", "info"),
 	}
 
 	if cfg.DatabaseURL == "" {
 		errs = append(errs, fmt.Errorf("DATABASE_URL is required"))
+	}
+	if cfg.WorkerConcurrency < 1 {
+		errs = append(errs, fmt.Errorf("WORKER_CONCURRENCY must be >= 1, got %d", cfg.WorkerConcurrency))
+	}
+	if _, err := parseLevel(cfg.LogLevel); err != nil {
+		errs = append(errs, err)
 	}
 	if cfg.HeartbeatInterval >= cfg.LeaseDuration {
 		errs = append(errs, fmt.Errorf("HEARTBEAT_INTERVAL (%s) must be shorter than LEASE_DURATION (%s)",
@@ -77,8 +87,23 @@ func (c Config) LogValue() slog.Value {
 		slog.String("lease_duration", c.LeaseDuration.String()),
 		slog.String("heartbeat_interval", c.HeartbeatInterval.String()),
 		slog.String("poll_interval", c.PollInterval.String()),
+		slog.Int("worker_concurrency", c.WorkerConcurrency),
 		slog.String("log_level", c.LogLevel),
 	)
+}
+
+// SlogLevel returns LogLevel as a slog.Level. Load has already validated it.
+func (c Config) SlogLevel() slog.Level {
+	l, _ := parseLevel(c.LogLevel)
+	return l
+}
+
+func parseLevel(s string) (slog.Level, error) {
+	var l slog.Level
+	if err := l.UnmarshalText([]byte(s)); err != nil {
+		return slog.LevelInfo, fmt.Errorf("LOG_LEVEL: %q is not one of debug, info, warn, error", s)
+	}
+	return l, nil
 }
 
 func getString(key, def string) string {

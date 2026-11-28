@@ -34,6 +34,8 @@ func TestLoadErrors(t *testing.T) {
 		{"bad duration", map[string]string{"LEASE_DURATION": "soon"}, "LEASE_DURATION"},
 		{"negative duration", map[string]string{"POLL_INTERVAL": "-1s"}, "must be positive"},
 		{"bad int", map[string]string{"HTTP_PORT": "eighty"}, "HTTP_PORT"},
+		{"zero concurrency", map[string]string{"WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"},
+		{"bad log level", map[string]string{"LOG_LEVEL": "loud"}, "LOG_LEVEL"},
 		{"heartbeat not shorter than lease", map[string]string{
 			"LEASE_DURATION": "10s", "HEARTBEAT_INTERVAL": "10s",
 		}, "must be shorter"},
