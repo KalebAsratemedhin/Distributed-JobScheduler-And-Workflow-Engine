@@ -22,6 +22,16 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.NodeID == "" {
 		t.Error("NodeID should have a default")
 	}
+	if cfg.ShutdownGrace != 20*time.Second || cfg.ReaperInterval != 5*time.Second {
+		t.Errorf("ShutdownGrace = %s, ReaperInterval = %s, want 20s, 5s", cfg.ShutdownGrace, cfg.ReaperInterval)
+	}
+}
+
+// Two processes on one host (or a restarted container) must not share an ID.
+func TestDefaultNodeIDIsUniquePerProcessStart(t *testing.T) {
+	if a, b := defaultNodeID(), defaultNodeID(); a == b {
+		t.Errorf("defaultNodeID() returned %q twice", a)
+	}
 }
 
 func TestLoadErrors(t *testing.T) {

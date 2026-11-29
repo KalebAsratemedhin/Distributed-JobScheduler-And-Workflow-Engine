@@ -1,5 +1,29 @@
 name: workflow-engine
 
+# Settings shared by every engine service. Values come from .env (via
+# `make`), with defaults so `docker compose up` also works without one.
+x-engine: &engine
+  image: workflow-engine:dev
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  environment: &engine-env
+    # Inside the compose network Postgres is reachable as "postgres", not
+    # localhost, so this overrides the DATABASE_URL in .env.
+    DATABASE_URL: postgres://${POSTGRES_USER:-engine}:${POSTGRES_PASSWORD:-engine}@postgres:5432/${POSTGRES_DB:-engine}?sslmode=disable
+    LEASE_DURATION: ${LEASE_DURATION:-30s}
+    HEARTBEAT_INTERVAL: ${HEARTBEAT_INTERVAL:-10s}
+    POLL_INTERVAL: ${POLL_INTERVAL:-500ms}
+    WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+    SHUTDOWN_GRACE: ${SHUTDOWN_GRACE:-20s}
+    REAPER_INTERVAL: ${REAPER_INTERVAL:-5s}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    # NODE_ID is left unset: each process defaults to <container id>-<random>.
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -16,6 +40,40 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  # Runs once, applies pending migrations, exits 0. Everything else waits
+  # for it.
+  migrate:
+    <<: *engine
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *engine
+    command: ["api"]
+    environment:
+      <<: *engine-env
+      HTTP_PORT: "8080"
+    ports:
+      - "${API_PORT:-8080}:8080"
+
+  # Exactly one until Phase 3 adds leader election.
+  scheduler:
+    <<: *engine
+    command: ["scheduler"]
+
+  worker:
+    <<: *engine
+    command: ["worker"]
+    deploy:
+      replicas: ${WORKER_REPLICAS:-3}
+    # docker stop sends SIGTERM, then SIGKILL after this. It must cover
+    # SHUTDOWN_GRACE plus the final result reports (up to 10s), or tasks
+    # get killed mid-release and cost an attempt via the reaper instead.
+    stop_grace_period: 40s
 
 volumes:
   pgdata:

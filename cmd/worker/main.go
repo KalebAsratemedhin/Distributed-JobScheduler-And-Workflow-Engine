@@ -32,8 +32,9 @@ func run() error {
 		With("component", "worker", "node_id", cfg.NodeID)
 	slog.SetDefault(logger)
 
-	// SIGINT/SIGTERM cancel ctx: the executor stops claiming, cancels
-	// in-flight handlers and releases their tasks (T9), then returns.
+	// SIGINT/SIGTERM cancel ctx: the executor stops claiming, gives
+	// in-flight tasks SHUTDOWN_GRACE to finish, then cancels and releases
+	// the rest (T9) and returns.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -48,12 +49,16 @@ func run() error {
 
 	logger.Info("starting worker", "config", cfg, "task_types", reg.Types())
 	e := worker.New(store.New(pool), reg, worker.Config{
-		WorkerID:     cfg.NodeID,
-		Concurrency:  cfg.WorkerConcurrency,
-		Lease:        cfg.LeaseDuration,
-		PollInterval: cfg.PollInterval,
+		WorkerID:          cfg.NodeID,
+		Concurrency:       cfg.WorkerConcurrency,
+		Lease:             cfg.LeaseDuration,
+		HeartbeatInterval: cfg.HeartbeatInterval,
+		PollInterval:      cfg.PollInterval,
+		ShutdownGrace:     cfg.ShutdownGrace,
 	}, logger)
 	err = e.Run(ctx)
-	logger.Info("worker stopped")
+	s := e.Stats()
+	logger.Info("worker stopped", "leases_lost", s.LeasesLost,
+		"zombie_writes_rejected", s.ZombieWritesRejected, "heartbeat_failures", s.HeartbeatFailures)
 	return err
 }

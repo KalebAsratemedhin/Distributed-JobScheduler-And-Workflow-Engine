@@ -1,0 +1,7 @@
+{
+  "name": "slow",
+  "tasks": [
+    { "name": "short", "type": "sleep", "params": { "duration": "3s" }, "timeout": "60s" },
+    { "name": "long", "type": "sleep", "params": { "duration": "20s" }, "timeout": "60s" }
+  ]
+}

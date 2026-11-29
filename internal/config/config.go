@@ -5,6 +5,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -38,6 +40,16 @@ type Config struct {
 	// WorkerConcurrency is how many tasks one worker process runs at once.
 	WorkerConcurrency int
 
+	// ShutdownGrace is how long a worker waits for in-flight tasks to finish
+	// after SIGTERM before cancelling (and releasing) them. Keep it below the
+	// container runtime's kill timeout (docker stop_grace_period), leaving
+	// room for the final result reports.
+	ShutdownGrace time.Duration
+
+	// ReaperInterval is how often the scheduler looks for RUNNING tasks
+	// whose lease expired or whose execution timeout passed.
+	ReaperInterval time.Duration
+
 	// LogLevel is one of debug, info, warn, error.
 	LogLevel string
 }
@@ -54,6 +66,8 @@ func Load() (Config, error) {
 		HeartbeatInterval: getDuration("HEARTBEAT_INTERVAL", 10*time.Second, &errs),
 		PollInterval:      getDuration("POLL_INTERVAL", 500*time.Millisecond, &errs),
 		WorkerConcurrency: getInt("WORKER_CONCURRENCY", 4, &errs),
+		ShutdownGrace:     getDuration("SHUTDOWN_GRACE", 20*time.Second, &errs),
+		ReaperInterval:    getDuration("REAPER_INTERVAL", 5*time.Second, &errs),
 		LogLevel:          getString("LOG_LEVEL", "info"),
 	}
 
@@ -88,6 +102,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("heartbeat_interval", c.HeartbeatInterval.String()),
 		slog.String("poll_interval", c.PollInterval.String()),
 		slog.Int("worker_concurrency", c.WorkerConcurrency),
+		slog.String("shutdown_grace", c.ShutdownGrace.String()),
+		slog.String("reaper_interval", c.ReaperInterval.String()),
 		slog.String("log_level", c.LogLevel),
 	)
 }
@@ -143,12 +159,19 @@ func getDuration(key string, def time.Duration, errs *[]error) time.Duration {
 	return d
 }
 
+// defaultNodeID is <hostname>-<random>. The random part makes every process
+// start a new identity: in a container the PID is always 1 and a restarted
+// container keeps its hostname, so hostname-pid would let a restarted worker
+// reuse its dead predecessor's ID and make the logs (and task_attempts)
+// ambiguous about which incarnation did what.
 func defaultNodeID() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "node"
 	}
-	return fmt.Sprintf("%s-%d", host, os.Getpid())
+	b := make([]byte, 3)
+	_, _ = rand.Read(b) // crypto/rand.Read never returns an error
+	return host + "-" + hex.EncodeToString(b)
 }
 
 func redactURL(raw string) string {

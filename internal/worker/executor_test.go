@@ -38,6 +38,14 @@ type fakeStore struct {
 	lost     bool // report ErrLostOwnership for every transition
 	done     chan struct{}
 	want     int // close done after this many reports
+
+	// heartbeat, if set, decides each Heartbeat call; by default every
+	// lease is renewed.
+	heartbeat  func(leases []store.Lease) ([]uuid.UUID, error)
+	heartbeats int
+	// transientFails makes this many reports fail with a plain (retryable)
+	// error before they start succeeding.
+	transientFails int
 }
 
 func newFakeStore(want int, tasks ...store.ClaimedTask) *fakeStore {
@@ -62,9 +70,27 @@ func (f *fakeStore) Claim(_ context.Context, _ string, limit int, _ time.Duratio
 	return out, nil
 }
 
+func (f *fakeStore) Heartbeat(_ context.Context, _ string, leases []store.Lease, _ time.Duration) ([]uuid.UUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.heartbeats++
+	if f.heartbeat != nil {
+		return f.heartbeat(leases)
+	}
+	var ids []uuid.UUID
+	for _, l := range leases {
+		ids = append(ids, l.AttemptID)
+	}
+	return ids, nil
+}
+
 func (f *fakeStore) record(r report) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.transientFails > 0 {
+		f.transientFails--
+		return errors.New("connection reset by peer")
+	}
 	f.reports = append(f.reports, r)
 	if len(f.reports) == f.want {
 		close(f.done)

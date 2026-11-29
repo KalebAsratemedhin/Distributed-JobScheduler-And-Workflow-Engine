@@ -1,0 +1,120 @@
+# Phase 2 demo: distributed workers, crash recovery, graceful shutdown, zombies.
+#
+# Run with the VS Code "REST Client" extension or the JetBrains HTTP Client
+# (click "Send Request" above each ###).
+#
+# Setup (terminal), with short timings so recovery happens in seconds.
+# Stop any `make run-api` / `make run-worker` first (port 8080, and an old
+# worker without heartbeats would get its tasks reaped):
+#
+#   make up LEASE_DURATION=6s HEARTBEAT_INTERVAL=2s REAPER_INTERVAL=1s SHUTDOWN_GRACE=8s
+#   make ps                      # migrate exited 0; api, scheduler, 3 workers up
+#   make logs s=scheduler        # terminal 2: watch for "reaped task"
+#   make logs s=worker           # terminal 3: watch the workers
+#
+# Each act below is: send the requests, then run the docker command in its
+# comment, then send the GET to watch the result. Fault commands can't run
+# from an .http file, so they are comments to paste into a terminal.
+#
+# A run's GET only shows one run. To see all of them at once, use psql
+# (make psql) with the queries at the bottom of this file.
+
+@base = http://localhost:8080
+
+### Health check
+GET {{base}}/healthz
+
+### ---------------------------------------------------------------------
+### Setup: register the two demo workflows
+# sleepy: first -> second, 4s each, 3 attempts (recovers from crashes)
+POST {{base}}/workflows
+Content-Type: application/json
+
+< ./workflows/sleepy.json
+
+### slow: a 3s task and a 20s task, NO retry policy (max_attempts = 1)
+POST {{base}}/workflows
+Content-Type: application/json
+
+< ./workflows/slow.json
+
+### ---------------------------------------------------------------------
+### Act 1: a worker crashes mid-task (Phase 2 checkpoint)
+# Send this a few times (the checkpoint uses 20 runs; psql shows them all),
+# then within ~2s, in a terminal:
+#
+#   docker kill workflow-engine-worker-1
+#
+# About one lease (6s) later the scheduler logs "reaped task"
+# reason=lease_expired, and the tasks finish on the other workers.
+# Afterwards: docker start workflow-engine-worker-1 (it gets a NEW node_id).
+# @name crashRun
+POST {{base}}/workflows/sleepy/runs
+Content-Type: application/json
+
+{}
+
+### Watch the crash run: "first" may show attempts=2 (the dead worker's
+### attempt was LEASE_EXPIRED and counted), and the run ends SUCCEEDED
+GET {{base}}/runs/{{crashRun.response.body.id}}
+
+### ---------------------------------------------------------------------
+### Act 2: graceful deploy (docker stop)
+# Send this a few times, wait ~2s, then:
+#
+#   docker stop workflow-engine-worker-2
+#
+# Worker logs: "shutting down: waiting for in-flight tasks"; the 3s "short"
+# tasks still SUCCEED; after 8s "grace period over" and "task released" for
+# "long"; "worker stopped" with exit code 0. Released tasks are claimed by
+# another worker within the same second without using an attempt.
+# Afterwards: docker start workflow-engine-worker-2
+# @name deployRun
+POST {{base}}/workflows/slow/runs
+Content-Type: application/json
+
+{}
+
+### Watch the deploy run: "long" restarts elsewhere and still shows
+### attempts=1 (a release gives the attempt back), run ends SUCCEEDED
+GET {{base}}/runs/{{deployRun.response.body.id}}
+
+### ---------------------------------------------------------------------
+### Act 3: a zombie (docker pause past the lease)
+# Send this a few times, wait ~2s, then:
+#
+#   docker pause workflow-engine-worker-3; sleep 12; docker unpause workflow-engine-worker-3
+#
+# While frozen, the reaper takes its tasks back. After unpause, worker-3 logs
+# "no successful heartbeat for a whole lease ... cancelling" and
+# "task abandoned: lease lost"; a task that finished at that moment logs
+# "result discarded: attempt no longer owns the task" (zombie write rejected).
+# @name zombieRun
+POST {{base}}/workflows/slow/runs
+Content-Type: application/json
+
+{}
+
+### Watch the zombie run. Act 4, the trade-off: if worker-3 held this run's
+### tasks, they end FAILED: "slow" has max_attempts = 1 and a lease expiry
+### counts as an attempt (D3: protection against poison tasks)
+GET {{base}}/runs/{{zombieRun.response.body.id}}
+
+### ---------------------------------------------------------------------
+### Every run at once: paste into `make psql`
+#
+#   -- runs by state
+#   SELECT state, count(*) FROM workflow_runs GROUP BY 1;
+#
+#   -- attempts by outcome: LEASE_EXPIRED (Acts 1, 3), RELEASED (Act 2)
+#   SELECT state, count(*) FROM task_attempts GROUP BY 1 ORDER BY 1;
+#
+#   -- the history of every task that was recovered or released
+#   SELECT t.name, a.attempt_number, a.worker_id, a.state,
+#          to_char(a.started_at, 'HH24:MI:SS') AS started,
+#          to_char(a.finished_at, 'HH24:MI:SS') AS finished
+#   FROM task_attempts a JOIN tasks t ON t.id = a.task_id
+#   WHERE t.id IN (SELECT task_id FROM task_attempts WHERE state IN ('LEASE_EXPIRED', 'RELEASED'))
+#   ORDER BY t.id, a.attempt_number;
+#
+# Done: make down (keeps the data volume)

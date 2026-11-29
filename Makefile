@@ -4,32 +4,42 @@ export
 
 COMPOSE := docker compose -f deploy/docker-compose.yml --env-file .env
 GOOSE   := GOOSE_DRIVER=postgres GOOSE_DBSTRING="$(DATABASE_URL)" GOOSE_MIGRATION_DIR=migrations go tool goose
-BINS    := api scheduler worker chaos
+BINS    := api scheduler worker migrate chaos
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs psql migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
+.PHONY: help up db down ps logs psql run-api run-worker run-scheduler migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
 
-## --- Local infrastructure ---
-up: ## Start Postgres and wait until healthy
-	$(COMPOSE) up -d --wait
+## --- Cluster (Docker Compose) ---
+up: ## Build and start the whole cluster: postgres, migrate, api, scheduler, workers
+	$(COMPOSE) up -d --build
 
-down: ## Stop containers (keeps data volume)
+db: ## Start only Postgres and wait until healthy (for running binaries with go run)
+	$(COMPOSE) up -d --wait postgres
+
+down: ## Stop and remove containers (keeps data volume)
 	$(COMPOSE) down
 
-logs: ## Tail container logs
-	$(COMPOSE) logs -f
+ps: ## Show cluster containers
+	$(COMPOSE) ps
+
+logs: ## Tail container logs (make logs s=worker for one service)
+	$(COMPOSE) logs -f $(s)
+
+## --- Run binaries locally (loads .env) ---
+run-api: ## Run the API with go run
+	go run ./cmd/api
+
+run-worker: ## Run a worker with go run
+	go run ./cmd/worker
+
+run-scheduler: ## Run the scheduler (reaper) with go run
+	go run ./cmd/scheduler
 
 psql: ## Open a psql shell inside the Postgres container
 	$(COMPOSE) exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
-
-run-api: ## Run the API locally
-	go run ./cmd/api
-
-run-worker: ## Run a worker locally
-	go run ./cmd/worker
 
 ## --- Migrations (goose) ---
 migrate-up: ## Apply all pending migrations

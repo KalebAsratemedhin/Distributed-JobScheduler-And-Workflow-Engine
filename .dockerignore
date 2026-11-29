@@ -1,0 +1,11 @@
+.git
+.env
+bin/
+docs/
+graphify-out/
+tests/
+*.out
+coverage.*
+.DS_Store
+.idea/
+.vscode/

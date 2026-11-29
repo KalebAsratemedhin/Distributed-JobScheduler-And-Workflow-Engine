@@ -1,0 +1,13 @@
+{
+  "name": "sleepy",
+  "tasks": [
+    {
+      "name": "first", "type": "sleep", "params": { "duration": "4s" }, "timeout": "30s",
+      "retry": { "max_attempts": 3, "base_delay": "1s", "max_delay": "5s" }
+    },
+    {
+      "name": "second", "type": "sleep", "depends_on": ["first"], "params": { "duration": "4s" }, "timeout": "30s",
+      "retry": { "max_attempts": 3, "base_delay": "1s", "max_delay": "5s" }
+    }
+  ]
+}

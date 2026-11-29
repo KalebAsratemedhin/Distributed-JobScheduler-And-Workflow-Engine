@@ -307,48 +307,126 @@ func (s *Store) Fail(ctx context.Context, taskID, attemptID uuid.UUID, errText s
 			return fmt.Errorf("fail task: %w", err)
 		}
 
-		if err := finishAttempt(ctx, tx, attemptID, "FAILED", &errText); err != nil {
-			return err
-		}
-
-		if !permanent && p.CanRetry(attempt) {
-			o.State = TaskRetryWait
-			err := tx.QueryRow(ctx, `
-				UPDATE tasks
-				SET state = 'RETRY_WAIT', run_after = now() + $3::interval,
-				    worker_id = NULL, lease_expires_at = NULL
-				WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2
-				RETURNING run_after`,
-				taskID, attemptID, p.Delay(attempt)).Scan(&o.RetryAt)
-			if err != nil {
-				return fmt.Errorf("retry task: %w", translate(err))
-			}
-			return nil
-		}
-
-		o.State = TaskFailed
-		tag, err := tx.Exec(ctx, `
-			UPDATE tasks
-			SET state = 'FAILED', finished_at = now(),
-			    worker_id = NULL, lease_expires_at = NULL
-			WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2`,
-			taskID, attemptID)
-		if err != nil {
-			return fmt.Errorf("fail task: %w", translate(err))
-		}
-		if err := requireOneRow(tag); err != nil {
-			return fmt.Errorf("fail task %s: %w", taskID, err)
-		}
-		if o.Skipped, err = skipDescendants(ctx, tx, taskID); err != nil {
-			return err
-		}
-		o.RunState, err = finishRunIfDone(ctx, tx, runID)
+		o, err = endAttempt(ctx, tx, runID, taskID, attemptID, attemptEnd{
+			state: "FAILED", errText: errText, attempt: attempt, policy: p, permanent: permanent,
+		})
 		return err
 	})
 	if err != nil {
 		return Outcome{}, err
 	}
 	return o, nil
+}
+
+// attemptEnd describes how an attempt that did not succeed ended.
+type attemptEnd struct {
+	// state is the task_attempts.state to record: FAILED (the worker
+	// reported an error, or the reaper's timeout backstop) or LEASE_EXPIRED
+	// (the reaper found the lease expired).
+	state   string
+	errText string
+	// attempt is the task's attempt_count: the 1-based number of the attempt
+	// that just ended. policy is the task's retry policy.
+	attempt int
+	policy  retry.Policy
+	// permanent skips the retry even if attempts remain.
+	permanent bool
+}
+
+// endAttempt is the shared tail of every unsuccessful attempt (T5/T6 from
+// the worker, T7/T8 from the reaper). The caller holds the run lock and has
+// verified, under FOR UPDATE, that attemptID still owns the RUNNING task.
+//
+// It finishes the attempt row, then either moves the task to RETRY_WAIT
+// with a backoff, or to FAILED with its descendants SKIPPED and the run
+// closed if nothing is open any more.
+func endAttempt(ctx context.Context, tx pgx.Tx, runID, taskID, attemptID uuid.UUID, e attemptEnd) (Outcome, error) {
+	var o Outcome
+	if err := finishAttempt(ctx, tx, attemptID, e.state, &e.errText); err != nil {
+		return o, err
+	}
+
+	if !e.permanent && e.policy.CanRetry(e.attempt) {
+		o.State = TaskRetryWait
+		err := tx.QueryRow(ctx, `
+			UPDATE tasks
+			SET state = 'RETRY_WAIT', run_after = now() + $3::interval,
+			    worker_id = NULL, lease_expires_at = NULL
+			WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2
+			RETURNING run_after`,
+			taskID, attemptID, e.policy.Delay(e.attempt)).Scan(&o.RetryAt)
+		if err != nil {
+			return o, fmt.Errorf("retry task: %w", translate(err))
+		}
+		return o, nil
+	}
+
+	o.State = TaskFailed
+	tag, err := tx.Exec(ctx, `
+		UPDATE tasks
+		SET state = 'FAILED', finished_at = now(),
+		    worker_id = NULL, lease_expires_at = NULL
+		WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2`,
+		taskID, attemptID)
+	if err != nil {
+		return o, fmt.Errorf("fail task: %w", translate(err))
+	}
+	if err := requireOneRow(tag); err != nil {
+		return o, fmt.Errorf("fail task %s: %w", taskID, err)
+	}
+	if o.Skipped, err = skipDescendants(ctx, tx, taskID); err != nil {
+		return o, err
+	}
+	o.RunState, err = finishRunIfDone(ctx, tx, runID)
+	return o, err
+}
+
+// Heartbeat (T3) extends the lease of each of workerID's attempts that
+// still owns its task, in one statement, and returns the attempt IDs it
+// renewed. An attempt missing from the result has lost its task (the reaper
+// took it back after the lease expired, or the timeout backstop failed it)
+// and its worker must stop working on it.
+//
+// The lease is measured from the database's now() at the moment the UPDATE
+// runs (D8), so the new expiry is never earlier than one computed from the
+// moment the worker sent the request (D9 relies on this).
+func (s *Store) Heartbeat(ctx context.Context, workerID string, leases []Lease, lease time.Duration) ([]uuid.UUID, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	taskIDs := make([]uuid.UUID, len(leases))
+	attemptIDs := make([]uuid.UUID, len(leases))
+	for i, l := range leases {
+		taskIDs[i], attemptIDs[i] = l.TaskID, l.AttemptID
+	}
+	// unnest pairs the two arrays row by row, so each task is matched by
+	// its primary key and renewed only if its current attempt is ours.
+	// worker_id is redundant with the attempt ID but makes a mixed-up
+	// caller harmless.
+	rows, err := s.pool.Query(ctx, `
+		UPDATE tasks t
+		SET lease_expires_at = now() + $3::interval
+		FROM unnest($1::uuid[], $2::uuid[]) AS l (task_id, attempt_id)
+		WHERE t.id = l.task_id
+		  AND t.current_attempt_id = l.attempt_id
+		  AND t.state = 'RUNNING'
+		  AND t.worker_id = $4
+		RETURNING t.current_attempt_id`,
+		taskIDs, attemptIDs, lease, workerID)
+	if err != nil {
+		return nil, fmt.Errorf("heartbeat: %w", err)
+	}
+	renewed, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, fmt.Errorf("heartbeat: %w", translate(err))
+	}
+	return renewed, nil
+}
+
+// Lease identifies one attempt's hold on a task, for Heartbeat.
+type Lease struct {
+	TaskID    uuid.UUID
+	AttemptID uuid.UUID
 }
 
 // Release (T9) gives a task back without consuming an attempt: RUNNING ->
