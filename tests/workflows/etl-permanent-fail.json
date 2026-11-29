@@ -1,0 +1,14 @@
+{
+  "name": "etl-permanent-fail",
+  "tasks": [
+    { "name": "extract", "type": "echo", "params": { "src": "s3" }, "timeout": "5s" },
+    {
+      "name": "clean", "type": "always_fail_permanent", "depends_on": ["extract"],
+      "retry": { "max_attempts": 6, "base_delay": "1s", "max_delay": "10s" },
+      "timeout": "5s"
+    },
+    { "name": "enrich", "type": "sleep", "depends_on": ["extract"], "params": { "duration": "3s" }, "timeout": "10s" },
+    { "name": "join", "type": "echo", "depends_on": ["clean", "enrich"], "timeout": "5s" },
+    { "name": "publish", "type": "echo", "depends_on": ["join"], "timeout": "5s" }
+  ]
+}

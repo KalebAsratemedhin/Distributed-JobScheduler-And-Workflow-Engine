@@ -1,0 +1,77 @@
+# Phase 1 demo: REST requests for the single-node engine.
+#
+# Run with the VS Code "REST Client" extension or the JetBrains HTTP Client
+# (click "Send Request" above each ###). Start Postgres, the API and a worker
+# first:  make up && make migrate-up, then `make run-api` / `make run-worker`
+# (or `set -a; source .env; set +a` before `go run`).
+#
+# Requests that start runs are named (# @name ...) so later requests can
+# reuse the run id from their response.
+
+@base = http://localhost:8080
+
+### Health check
+GET {{base}}/healthz
+
+### ---------------------------------------------------------------------
+### Act 1: validation -- a cycle is rejected with a descriptive 400
+POST {{base}}/workflows
+Content-Type: application/json
+
+< ./workflows/cycle.json
+
+### Unknown workflow -> 404 with the standard error shape
+POST {{base}}/workflows/does-not-exist/runs
+Content-Type: application/json
+
+{}
+
+### ---------------------------------------------------------------------
+### Act 2: diamond DAG with a flaky task (retries + fan-out/fan-in)
+POST {{base}}/workflows
+Content-Type: application/json
+
+< ./workflows/etl.json
+
+### Start an etl run
+# @name etlRun
+POST {{base}}/workflows/etl/runs
+Content-Type: application/json
+
+{}
+
+### Poll the etl run (re-send to watch states change)
+GET {{base}}/runs/{{etlRun.response.body.id}}
+
+### ---------------------------------------------------------------------
+### Act 3: permanent failure -> FAILED immediately, descendants SKIPPED
+POST {{base}}/workflows
+Content-Type: application/json
+
+< ./workflows/etl-permanent-fail.json
+
+### Start a permanent-fail run
+# @name failRun
+POST {{base}}/workflows/etl-permanent-fail/runs
+Content-Type: application/json
+
+{}
+
+### Poll the permanent-fail run
+GET {{base}}/runs/{{failRun.response.body.id}}
+
+### ---------------------------------------------------------------------
+### Bonus: idempotency -- send this twice, the run id must not change
+# @name idemRun
+POST {{base}}/workflows/etl/runs
+Content-Type: application/json
+Idempotency-Key: demo-key-1
+
+{}
+
+### Same key again -> same run returned
+POST {{base}}/workflows/etl/runs
+Content-Type: application/json
+Idempotency-Key: demo-key-1
+
+{}

@@ -25,6 +25,12 @@ logs: ## Tail container logs
 psql: ## Open a psql shell inside the Postgres container
 	$(COMPOSE) exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
 
+run-api: ## Run the API locally
+	go run ./cmd/api
+
+run-worker: ## Run a worker locally
+	go run ./cmd/worker
+
 ## --- Migrations (goose) ---
 migrate-up: ## Apply all pending migrations
 	$(GOOSE) up

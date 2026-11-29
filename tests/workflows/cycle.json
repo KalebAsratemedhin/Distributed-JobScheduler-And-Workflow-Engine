@@ -1,0 +1,7 @@
+{
+  "name": "bad-cycle",
+  "tasks": [
+    { "name": "a", "type": "echo", "depends_on": ["b"], "timeout": "5s" },
+    { "name": "b", "type": "echo", "depends_on": ["a"], "timeout": "5s" }
+  ]
+}
