@@ -45,9 +45,21 @@ func leaseExpiry(t *testing.T, pool *pgxpool.Pool, taskID uuid.UUID) time.Time {
 	return exp
 }
 
+// leaderFence makes the test the scheduler leader (a new term on every
+// call) and returns the fence for it. Reaping is leader work.
+func leaderFence(t *testing.T, s *store.Store) store.Fence {
+	t.Helper()
+	const holder = "test-leader"
+	epoch, ok, err := s.AcquireLeadership(context.Background(), leaderName, holder, time.Hour)
+	if err != nil || !ok {
+		t.Fatalf("AcquireLeadership: %v, %v", ok, err)
+	}
+	return store.Fence{Name: leaderName, Holder: holder, Epoch: epoch}
+}
+
 func reapExpired(t *testing.T, s *store.Store) []store.Reaped {
 	t.Helper()
-	reaped, err := s.ReapExpiredLeases(context.Background(), 100)
+	reaped, err := s.ReapExpiredLeases(context.Background(), leaderFence(t, s), 100)
 	if err != nil {
 		t.Fatalf("ReapExpiredLeases: %v", err)
 	}
@@ -214,15 +226,15 @@ func TestReapExpiredLeasesRespectsLimit(t *testing.T) {
 		expireLease(t, pool, c.ID)
 	}
 	ctx := context.Background()
-	first, err := s.ReapExpiredLeases(ctx, 2)
+	first, err := s.ReapExpiredLeases(ctx, leaderFence(t, s), 2)
 	if err != nil || len(first) != 2 {
 		t.Fatalf("first batch = %d (err %v), want 2", len(first), err)
 	}
-	rest, err := s.ReapExpiredLeases(ctx, 2)
+	rest, err := s.ReapExpiredLeases(ctx, leaderFence(t, s), 2)
 	if err != nil || len(rest) != 1 {
 		t.Fatalf("second batch = %d (err %v), want 1", len(rest), err)
 	}
-	if none, _ := s.ReapExpiredLeases(ctx, 0); none != nil {
+	if none, _ := s.ReapExpiredLeases(ctx, leaderFence(t, s), 0); none != nil {
 		t.Errorf("limit 0 reaped %v", none)
 	}
 }
@@ -240,7 +252,7 @@ func TestReapTimedOutFailsHungTask(t *testing.T) {
 	a := claimNamed(t, s, "a")["a"]
 
 	// Within timeout + grace: left alone.
-	if got, err := s.ReapTimedOut(ctx, time.Minute, 100); err != nil || len(got) != 0 {
+	if got, err := s.ReapTimedOut(ctx, leaderFence(t, s), time.Minute, 100); err != nil || len(got) != 0 {
 		t.Fatalf("reaped %+v (err %v) before the timeout", got, err)
 	}
 
@@ -248,10 +260,10 @@ func TestReapTimedOutFailsHungTask(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE tasks SET started_at = now() - interval '3 minutes' WHERE id = $1`, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.ReapTimedOut(ctx, 5*time.Minute, 100); len(got) != 0 {
+	if got, _ := s.ReapTimedOut(ctx, leaderFence(t, s), 5*time.Minute, 100); len(got) != 0 {
 		t.Fatalf("reaped %+v inside the grace period", got)
 	}
-	reaped, err := s.ReapTimedOut(ctx, time.Minute, 100)
+	reaped, err := s.ReapTimedOut(ctx, leaderFence(t, s), time.Minute, 100)
 	if err != nil || len(reaped) != 1 {
 		t.Fatalf("reaped %d (err %v), want 1", len(reaped), err)
 	}

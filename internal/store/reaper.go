@@ -60,7 +60,11 @@ type reapCandidate struct {
 //
 // Per-task failures don't stop the batch: it returns what it reaped along
 // with the joined errors.
-func (s *Store) ReapExpiredLeases(ctx context.Context, limit int) ([]Reaped, error) {
+//
+// Reaping is leader work: each task is reaped in its own transaction fenced
+// by f (WithLeaderTx). Once the term is over, the batch stops with
+// ErrNotLeader and nothing more is written.
+func (s *Store) ReapExpiredLeases(ctx context.Context, f Fence, limit int) ([]Reaped, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -75,7 +79,7 @@ func (s *Store) ReapExpiredLeases(ctx context.Context, limit int) ([]Reaped, err
 	if err != nil {
 		return nil, err
 	}
-	return s.reapEach(ctx, cands, ReapLeaseExpired,
+	return s.reapEach(ctx, f, cands, ReapLeaseExpired,
 		`lease_expires_at < now()`, nil)
 }
 
@@ -88,7 +92,9 @@ func (s *Store) ReapExpiredLeases(ctx context.Context, limit int) ([]Reaped, err
 // grace keeps the backstop from racing the worker's own timeout report.
 // Pass at least one lease duration. When the hung worker's next heartbeat
 // matches 0 rows, it cancels the task's context.
-func (s *Store) ReapTimedOut(ctx context.Context, grace time.Duration, limit int) ([]Reaped, error) {
+//
+// Fenced by f, like ReapExpiredLeases.
+func (s *Store) ReapTimedOut(ctx context.Context, f Fence, grace time.Duration, limit int) ([]Reaped, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -101,7 +107,7 @@ func (s *Store) ReapTimedOut(ctx context.Context, grace time.Duration, limit int
 	if err != nil {
 		return nil, err
 	}
-	return s.reapEach(ctx, cands, ReapTimedOut,
+	return s.reapEach(ctx, f, cands, ReapTimedOut,
 		`started_at + timeout + $3::interval < now()`, []any{grace})
 }
 
@@ -127,13 +133,15 @@ func (s *Store) reapCandidates(ctx context.Context, query string, args ...any) (
 // stillDue is the candidate condition, re-checked under the lock. Its
 // parameters start at $3 ($1, $2 are the task and attempt IDs); extra holds
 // their values. It is one of two constants above, never caller input.
-func (s *Store) reapEach(ctx context.Context, cands []reapCandidate, reason ReapReason, stillDue string, extra []any) ([]Reaped, error) {
+func (s *Store) reapEach(ctx context.Context, f Fence, cands []reapCandidate, reason ReapReason, stillDue string, extra []any) ([]Reaped, error) {
 	var reaped []Reaped
 	var errs []error
 	for _, c := range cands {
-		o, ok, err := s.reapOne(ctx, c, reason, stillDue, extra)
+		o, ok, err := s.reapOne(ctx, f, c, reason, stillDue, extra)
 		if err != nil {
-			if ctx.Err() != nil {
+			// A lost term or a cancelled context fails every remaining
+			// candidate the same way: stop.
+			if ctx.Err() != nil || errors.Is(err, ErrNotLeader) {
 				errs = append(errs, err)
 				break
 			}
@@ -151,11 +159,15 @@ func (s *Store) reapEach(ctx context.Context, cands []reapCandidate, reason Reap
 	return reaped, errors.Join(errs...)
 }
 
-// reapOne takes one task back, if it is still due. ok is false when the
-// worker won the race (heartbeat, result or release landed between the scan
-// and the lock): nothing was written.
-func (s *Store) reapOne(ctx context.Context, c reapCandidate, reason ReapReason, stillDue string, extra []any) (o Outcome, ok bool, err error) {
-	err = WithTx(ctx, s.pool, func(tx pgx.Tx) error {
+// reapOne takes one task back, if it is still due, in a transaction fenced
+// by f. ok is false when the worker won the race (heartbeat, result or
+// release landed between the scan and the lock): nothing was written.
+//
+// Lock order: the fence takes a shared lock on leader_lease first, then
+// lockRun takes the run and task. The elector only ever locks leader_lease
+// on its own, so this order can't deadlock with it.
+func (s *Store) reapOne(ctx context.Context, f Fence, c reapCandidate, reason ReapReason, stillDue string, extra []any) (o Outcome, ok bool, err error) {
+	err = s.WithLeaderTx(ctx, f, func(tx pgx.Tx) error {
 		// Same lock order as every other terminal transition: run row
 		// first, then the task (see lockRun).
 		runID, err := lockRun(ctx, tx, c.taskID)

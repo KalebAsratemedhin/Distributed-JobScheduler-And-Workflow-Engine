@@ -24,6 +24,9 @@ type Store interface {
 	LatestDefinition(ctx context.Context, name string) (store.Definition, error)
 	CreateRun(ctx context.Context, p store.CreateRunParams) (store.Run, bool, error)
 	GetRun(ctx context.Context, id uuid.UUID) (store.RunDetail, error)
+	CreateSchedule(ctx context.Context, p store.CreateScheduleParams) (store.Schedule, error)
+	ListSchedules(ctx context.Context) ([]store.Schedule, error)
+	SetScheduleEnabled(ctx context.Context, name string, enabled bool) (store.Schedule, error)
 	Ping(ctx context.Context) error
 }
 
@@ -50,6 +53,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /workflows", s.createWorkflow)
 	mux.HandleFunc("POST /workflows/{name}/runs", s.createRun)
 	mux.HandleFunc("GET /runs/{id}", s.getRun)
+	mux.HandleFunc("POST /schedules", s.createSchedule)
+	mux.HandleFunc("GET /schedules", s.listSchedules)
+	mux.HandleFunc("POST /schedules/{name}/enable", s.setScheduleEnabled(true))
+	mux.HandleFunc("POST /schedules/{name}/disable", s.setScheduleEnabled(false))
 	mux.HandleFunc("GET /healthz", s.healthz)
 	// Anything else: a JSON 404 instead of the mux's plain-text one. "/"
 	// matches every method, so a known path with the wrong method also

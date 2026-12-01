@@ -20,12 +20,13 @@ import (
 
 // fakeStore keeps definitions and runs in memory.
 type fakeStore struct {
-	defs    map[string]store.Definition
-	runs    map[uuid.UUID]store.RunDetail
-	byKey   map[string]uuid.UUID
-	lastRun store.CreateRunParams
-	pingErr error
-	failAll error // returned by every write, to test 500s
+	defs      map[string]store.Definition
+	runs      map[uuid.UUID]store.RunDetail
+	byKey     map[string]uuid.UUID
+	lastRun   store.CreateRunParams
+	schedules map[string]store.Schedule
+	pingErr   error
+	failAll   error // returned by every write, to test 500s
 }
 
 func newFake() *fakeStore {

@@ -18,9 +18,15 @@ func (s *Store) Ping(ctx context.Context) error {
 // LatestDefinition returns the highest version of the named workflow, or
 // ErrNotFound.
 func (s *Store) LatestDefinition(ctx context.Context, name string) (Definition, error) {
+	return latestDefinition(ctx, s.pool, name)
+}
+
+// latestDefinition is LatestDefinition on any DBTX, so a transaction (the
+// schedule firer) can resolve the version it starts a run of.
+func latestDefinition(ctx context.Context, db DBTX, name string) (Definition, error) {
 	var d Definition
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
+	err := db.QueryRow(ctx, `
 		SELECT id, name, version, dag, created_at
 		FROM workflow_definitions
 		WHERE name = $1

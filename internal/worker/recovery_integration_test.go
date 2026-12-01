@@ -18,6 +18,18 @@ import (
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/worker"
 )
 
+// leaderFence makes the test the scheduler leader (a new term on every
+// call) and returns the fence for it. Reaping is leader work.
+func leaderFence(t *testing.T, s *store.Store) store.Fence {
+	t.Helper()
+	const holder = "test-leader"
+	epoch, ok, err := s.AcquireLeadership(context.Background(), scheduler.SchedulerLease, holder, time.Hour)
+	if err != nil || !ok {
+		t.Fatalf("AcquireLeadership: %v, %v", ok, err)
+	}
+	return store.Fence{Name: scheduler.SchedulerLease, Holder: holder, Epoch: epoch}
+}
+
 // background runs fn(ctx) until the test ends.
 func background(t *testing.T, fn func(ctx context.Context) error) {
 	t.Helper()
@@ -66,7 +78,7 @@ func TestDeadWorkersTaskIsRecovered(t *testing.T) {
 	background(t, live.Run)
 	reaper := scheduler.NewReaper(s, scheduler.ReaperConfig{Interval: 50 * time.Millisecond, TimeoutGrace: time.Minute},
 		slog.New(slog.DiscardHandler))
-	background(t, reaper.Run)
+	background(t, func(ctx context.Context) error { return reaper.Run(ctx, leaderFence(t, s)) })
 
 	for {
 		var state string
@@ -154,7 +166,7 @@ func TestReapedTaskIsCancelledOnItsWorker(t *testing.T) {
 		if _, err := pool.Exec(ctx, `UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE state = 'RUNNING'`); err != nil {
 			t.Fatal(err)
 		}
-		got, err := s.ReapExpiredLeases(ctx, 10)
+		got, err := s.ReapExpiredLeases(ctx, leaderFence(t, s), 10)
 		if err != nil {
 			t.Fatal(err)
 		}

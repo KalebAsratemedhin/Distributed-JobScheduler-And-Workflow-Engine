@@ -21,6 +21,7 @@ x-engine: &engine
     WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
     SHUTDOWN_GRACE: ${SHUTDOWN_GRACE:-20s}
     REAPER_INTERVAL: ${REAPER_INTERVAL:-5s}
+    SCHEDULE_INTERVAL: ${SCHEDULE_INTERVAL:-1s}
     LOG_LEVEL: ${LOG_LEVEL:-info}
     # NODE_ID is left unset: each process defaults to <container id>-<random>.
 
@@ -60,10 +61,12 @@ services:
     ports:
       - "${API_PORT:-8080}:8080"
 
-  # Exactly one until Phase 3 adds leader election.
+  # Leader-elected: one replica leads (reaper + cron), the rest stand by.
   scheduler:
     <<: *engine
     command: ["scheduler"]
+    deploy:
+      replicas: ${SCHEDULER_REPLICAS:-3}
 
   worker:
     <<: *engine

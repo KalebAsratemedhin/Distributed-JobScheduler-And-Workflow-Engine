@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -10,8 +11,8 @@ import (
 
 // ReaperStore is the part of *store.Store the reaper uses.
 type ReaperStore interface {
-	ReapExpiredLeases(ctx context.Context, limit int) ([]store.Reaped, error)
-	ReapTimedOut(ctx context.Context, grace time.Duration, limit int) ([]store.Reaped, error)
+	ReapExpiredLeases(ctx context.Context, f store.Fence, limit int) ([]store.Reaped, error)
+	ReapTimedOut(ctx context.Context, f store.Fence, grace time.Duration, limit int) ([]store.Reaped, error)
 }
 
 var _ ReaperStore = (*store.Store)(nil)
@@ -34,9 +35,10 @@ type ReaperConfig struct {
 // lease, T7) or stuck (execution timeout far exceeded, T8).
 //
 // Every reap is a conditional transition re-checked under locks, so
-// running more than one reaper is safe (just wasteful). Phase 3 restricts
-// it to the leader anyway, because the design keeps all recovery work in
-// one place.
+// running more than one reaper would be safe (just wasteful). It is leader
+// work anyway, because the design keeps all recovery work in one place:
+// every reap runs in a transaction fenced by the current term, so a stale
+// leader's reaper writes nothing.
 type Reaper struct {
 	store ReaperStore
 	cfg   ReaperConfig
@@ -52,13 +54,18 @@ func NewReaper(s ReaperStore, cfg ReaperConfig, log *slog.Logger) *Reaper {
 }
 
 // Run sweeps immediately and then every Interval until ctx is cancelled.
+// It is meant to run for one leadership term, with ctx the term's
+// leadership context and f its fence.
+//
 // Sweep errors are logged, not returned: the next sweep tries again, and
-// the scan is naturally idempotent.
-func (r *Reaper) Run(ctx context.Context) error {
+// the scan is naturally idempotent. That includes ErrNotLeader: the term is
+// over by the database's account, the elector will cancel ctx shortly, and
+// until then every sweep is fenced out and writes nothing.
+func (r *Reaper) Run(ctx context.Context, f store.Fence) error {
 	ticker := time.NewTicker(r.cfg.Interval)
 	defer ticker.Stop()
 	for {
-		r.Sweep(ctx)
+		r.Sweep(ctx, f)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -67,14 +74,14 @@ func (r *Reaper) Run(ctx context.Context) error {
 	}
 }
 
-// Sweep runs one pass of both reapers and returns how many tasks it took
-// back.
-func (r *Reaper) Sweep(ctx context.Context) int {
+// Sweep runs one pass of both reapers under fence f and returns how many
+// tasks it took back.
+func (r *Reaper) Sweep(ctx context.Context, f store.Fence) int {
 	n := r.drain(ctx, "lease expiry", func(ctx context.Context) ([]store.Reaped, error) {
-		return r.store.ReapExpiredLeases(ctx, r.cfg.BatchSize)
+		return r.store.ReapExpiredLeases(ctx, f, r.cfg.BatchSize)
 	})
 	n += r.drain(ctx, "timeout backstop", func(ctx context.Context) ([]store.Reaped, error) {
-		return r.store.ReapTimedOut(ctx, r.cfg.TimeoutGrace, r.cfg.BatchSize)
+		return r.store.ReapTimedOut(ctx, f, r.cfg.TimeoutGrace, r.cfg.BatchSize)
 	})
 	return n
 }
@@ -89,7 +96,11 @@ func (r *Reaper) drain(ctx context.Context, what string, reap func(context.Conte
 		}
 		total += len(reaped)
 		if err != nil {
-			if ctx.Err() == nil {
+			switch {
+			case ctx.Err() != nil:
+			case errors.Is(err, store.ErrNotLeader):
+				r.log.Warn("reaper fenced out: no longer leader", "sweep", what, "error", err)
+			default:
 				r.log.Error("reaper sweep failed", "sweep", what, "error", err)
 			}
 			break

@@ -1,7 +1,9 @@
 // Package scheduler holds the work that recovers and drives the system
 // rather than running tasks.
 //
-// Phase 2: the Reaper (T7/T8), run by a single scheduler instance. Phase 3
-// adds leader election so that several replicas can run, with only the
-// leader reaping inside fenced transactions.
+// Every scheduler replica runs an Elector. The one holding the leader_lease
+// row runs LeaderWork for its term: the Reaper (T7/T8) and the cron Firer.
+// Every write they make goes through store.WithLeaderTx, fenced by the
+// term's epoch, so a leader that was paused past its lease can't write when
+// it wakes up.
 package scheduler

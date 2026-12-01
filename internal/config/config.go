@@ -50,6 +50,10 @@ type Config struct {
 	// whose lease expired or whose execution timeout passed.
 	ReaperInterval time.Duration
 
+	// ScheduleInterval is how often the leader checks for due cron
+	// schedules. It bounds how late an on-time fire can be.
+	ScheduleInterval time.Duration
+
 	// LogLevel is one of debug, info, warn, error.
 	LogLevel string
 }
@@ -68,6 +72,7 @@ func Load() (Config, error) {
 		WorkerConcurrency: getInt("WORKER_CONCURRENCY", 4, &errs),
 		ShutdownGrace:     getDuration("SHUTDOWN_GRACE", 20*time.Second, &errs),
 		ReaperInterval:    getDuration("REAPER_INTERVAL", 5*time.Second, &errs),
+		ScheduleInterval:  getDuration("SCHEDULE_INTERVAL", time.Second, &errs),
 		LogLevel:          getString("LOG_LEVEL", "info"),
 	}
 
@@ -104,6 +109,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("worker_concurrency", c.WorkerConcurrency),
 		slog.String("shutdown_grace", c.ShutdownGrace.String()),
 		slog.String("reaper_interval", c.ReaperInterval.String()),
+		slog.String("schedule_interval", c.ScheduleInterval.String()),
 		slog.String("log_level", c.LogLevel),
 	)
 }
