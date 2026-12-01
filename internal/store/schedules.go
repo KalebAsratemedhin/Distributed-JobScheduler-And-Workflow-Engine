@@ -330,7 +330,11 @@ func fireOnce(ctx context.Context, tx pgx.Tx, f Fence, sc Schedule, def Definiti
 		if tag.RowsAffected() == 0 {
 			return errAlreadyFired
 		}
-		return nil
+		// In the savepoint, so a duplicate fire rolls back its event too.
+		return emit(ctx, sp, EventRunStarted, runStartedEvent{
+			RunID: runID, DefinitionID: def.ID, Workflow: def.Name,
+			Schedule: sc.Name, ScheduledFor: &at,
+		})
 	})
 	return runID, err
 }

@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/config"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/ledger"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/store"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/task"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/worker"
@@ -46,6 +47,9 @@ func run() error {
 
 	reg := task.NewRegistry()
 	task.RegisterDemo(reg)
+	// The ledger shares the engine's database (and pool) for convenience
+	// only; treat it as an external system (see package ledger).
+	task.RegisterLedger(reg, ledger.New(pool))
 
 	logger.Info("starting worker", "config", cfg, "task_types", reg.Types())
 	e := worker.New(store.New(pool), reg, worker.Config{

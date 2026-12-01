@@ -4,10 +4,10 @@ export
 
 COMPOSE := docker compose -f deploy/docker-compose.yml --env-file .env
 GOOSE   := GOOSE_DRIVER=postgres GOOSE_DBSTRING="$(DATABASE_URL)" GOOSE_MIGRATION_DIR=migrations go tool goose
-BINS    := api scheduler worker migrate chaos
+BINS    := api scheduler worker migrate chaos webhook-sink
 
 .DEFAULT_GOAL := help
-.PHONY: help up db down ps logs psql run-api run-worker run-scheduler migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
+.PHONY: help up db down ps logs psql run-api run-worker run-scheduler run-sink migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -35,8 +35,11 @@ run-api: ## Run the API with go run
 run-worker: ## Run a worker with go run
 	go run ./cmd/worker
 
-run-scheduler: ## Run the scheduler (reaper) with go run
+run-scheduler: ## Run the scheduler (reaper, cron, outbox relay) with go run
 	go run ./cmd/scheduler
+
+run-sink: ## Run the demo webhook sink with go run (port SINK_PORT, default 8090)
+	HTTP_PORT=$(or $(SINK_PORT),8090) go run ./cmd/webhook-sink
 
 psql: ## Open a psql shell inside the Postgres container
 	$(COMPOSE) exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)

@@ -45,7 +45,9 @@ var ErrInvalid = errors.New("invalid request")
 //  1. inserts the run (or finds the existing one by idempotency key),
 //  2. inserts one task row per DAG node, with pending_parents = number of
 //     dependencies, and state RUNNABLE (no parents) or PENDING (has parents),
-//  3. inserts one task_dependencies row per edge.
+//  3. inserts one task_dependencies row per edge,
+//  4. writes a run.started outbox event (not on an idempotent replay: that
+//     run already started, and its event was written then).
 //
 // One transaction means a crash at any point leaves either the whole run or
 // nothing: never a run with missing tasks, or tasks with missing edges (a
@@ -98,7 +100,12 @@ func (s *Store) CreateRun(ctx context.Context, p CreateRunParams) (run Run, crea
 		}
 		created = true
 
-		return insertTasks(ctx, tx, run.ID, wf)
+		if err := insertTasks(ctx, tx, run.ID, wf); err != nil {
+			return err
+		}
+		return emit(ctx, tx, EventRunStarted, runStartedEvent{
+			RunID: run.ID, DefinitionID: run.DefinitionID, Workflow: wf.Name,
+		})
 	})
 	if err != nil {
 		return Run{}, false, err

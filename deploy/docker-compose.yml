@@ -22,6 +22,9 @@ x-engine: &engine
     SHUTDOWN_GRACE: ${SHUTDOWN_GRACE:-20s}
     REAPER_INTERVAL: ${REAPER_INTERVAL:-5s}
     SCHEDULE_INTERVAL: ${SCHEDULE_INTERVAL:-1s}
+    # Like DATABASE_URL: the compose-network address, not .env's localhost one.
+    WEBHOOK_URL: http://webhook-sink:8090/events
+    OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-1s}
     LOG_LEVEL: ${LOG_LEVEL:-info}
     # NODE_ID is left unset: each process defaults to <container id>-<random>.
 
@@ -77,6 +80,20 @@ services:
     # SHUTDOWN_GRACE plus the final result reports (up to 10s), or tasks
     # get killed mid-release and cost an attempt via the reaper instead.
     stop_grace_period: 40s
+
+  # Demo consumer of outbox events (not part of the engine): records them,
+  # dedupes by event ID. GET localhost:8090/events to see what arrived.
+  # It reuses the engine image (one image, every binary) and so inherits its
+  # depends_on: migrate, harmless. environment replaces the engine's: the
+  # sink needs no database.
+  webhook-sink:
+    <<: *engine
+    command: ["webhook-sink"]
+    environment:
+      HTTP_PORT: "8090"
+      SINK_FAIL_RATE: ${SINK_FAIL_RATE:-0}
+    ports:
+      - "${SINK_PORT:-8090}:8090"
 
 volumes:
   pgdata:

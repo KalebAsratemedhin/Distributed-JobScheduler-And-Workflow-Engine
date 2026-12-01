@@ -2,7 +2,8 @@
 //
 // Run as many replicas as you like: they elect a leader through the
 // leader_lease row. The leader reaps tasks from dead or stuck workers and
-// fires cron schedules, every write fenced by its epoch. The others stand
+// fires cron schedules, every write fenced by its epoch, and delivers outbox
+// events to WEBHOOK_URL. The others stand
 // by, trying to acquire the lease, and take over when it expires (or at
 // once, when the leader shuts down cleanly and resigns).
 package main
@@ -15,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/config"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/outbox"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/scheduler"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/store"
 )
@@ -57,6 +59,12 @@ func run() error {
 		}, logger),
 		Firer: scheduler.NewFirer(s, scheduler.FirerConfig{Interval: cfg.ScheduleInterval}, logger),
 		Log:   logger,
+	}
+	if cfg.WebhookURL != "" {
+		work.Relay = outbox.NewRelay(s, outbox.NewHTTPSender(cfg.WebhookURL),
+			outbox.RelayConfig{PollInterval: cfg.OutboxPollInterval}, logger)
+	} else {
+		logger.Warn("WEBHOOK_URL not set: outbox events will accumulate undelivered")
 	}
 
 	// The leadership lease reuses the task lease timings: renew every

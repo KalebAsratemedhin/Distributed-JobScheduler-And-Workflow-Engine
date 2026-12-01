@@ -176,10 +176,14 @@ func loadParentOutputs(ctx context.Context, tx pgx.Tx, claimed []ClaimedTask) er
 //  1. locks the run row (see lockRun for why it comes first),
 //  2. moves the task RUNNING -> SUCCEEDED, conditional on attemptID still
 //     owning it, and stores output,
-//  3. finishes the attempt row,
+//  3. finishes the attempt row and writes a task.succeeded outbox event,
 //  4. decrements pending_parents on every child, promoting those that reach
 //     0 to RUNNABLE (D1),
-//  5. finishes the run if this was its last open task (D6).
+//  5. finishes the run if this was its last open task (D6), with a
+//     run.finished event.
+//
+// A zombie's Complete matches no row and rolls back, so it never emits an
+// event: events come only from transitions that actually happened.
 //
 // ErrLostOwnership means the attempt no longer owns the task (a zombie, or
 // another actor moved it): nothing is written and the result must be
@@ -200,20 +204,25 @@ func (s *Store) Complete(ctx context.Context, taskID, attemptID uuid.UUID, outpu
 			return err
 		}
 
-		tag, err := tx.Exec(ctx, `
+		ev := taskEvent{RunID: runID, TaskID: taskID}
+		err = tx.QueryRow(ctx, `
 			UPDATE tasks
 			SET state = 'SUCCEEDED', output = $3::jsonb, finished_at = now(),
 			    worker_id = NULL, lease_expires_at = NULL
-			WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2`,
-			taskID, attemptID, out)
+			WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2
+			RETURNING name, attempt_count`,
+			taskID, attemptID, out).Scan(&ev.Task, &ev.Attempt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("complete task %s: %w", taskID, ErrLostOwnership)
+		}
 		if err != nil {
 			return fmt.Errorf("complete task: %w", translate(err))
 		}
-		if err := requireOneRow(tag); err != nil {
-			return fmt.Errorf("complete task %s: %w", taskID, err)
-		}
 
 		if err := finishAttempt(ctx, tx, attemptID, "SUCCEEDED", nil); err != nil {
+			return err
+		}
+		if err := emit(ctx, tx, EventTaskSucceeded, ev); err != nil {
 			return err
 		}
 
@@ -362,17 +371,24 @@ func endAttempt(ctx context.Context, tx pgx.Tx, runID, taskID, attemptID uuid.UU
 	}
 
 	o.State = TaskFailed
-	tag, err := tx.Exec(ctx, `
+	ev := taskEvent{RunID: runID, TaskID: taskID, Attempt: e.attempt, Error: e.errText}
+	err := tx.QueryRow(ctx, `
 		UPDATE tasks
 		SET state = 'FAILED', finished_at = now(),
 		    worker_id = NULL, lease_expires_at = NULL
-		WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2`,
-		taskID, attemptID)
+		WHERE id = $1 AND state = 'RUNNING' AND current_attempt_id = $2
+		RETURNING name`,
+		taskID, attemptID).Scan(&ev.Task)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return o, fmt.Errorf("fail task %s: %w", taskID, ErrLostOwnership)
+	}
 	if err != nil {
 		return o, fmt.Errorf("fail task: %w", translate(err))
 	}
-	if err := requireOneRow(tag); err != nil {
-		return o, fmt.Errorf("fail task %s: %w", taskID, err)
+	// Only the final failure is an event: a retry is internal detail, and
+	// consumers would otherwise see "failed" for a task that later succeeds.
+	if err := emit(ctx, tx, EventTaskFailed, ev); err != nil {
+		return o, err
 	}
 	if o.Skipped, err = skipDescendants(ctx, tx, taskID); err != nil {
 		return o, err
@@ -557,6 +573,9 @@ func finishRunIfDone(ctx context.Context, tx pgx.Tx, runID uuid.UUID) (RunState,
 	}
 	if tag.RowsAffected() == 0 {
 		return "", nil // already closed; can't happen under the run lock
+	}
+	if err := emit(ctx, tx, EventRunFinished, runFinishedEvent{RunID: runID, State: state}); err != nil {
+		return "", err
 	}
 	return state, nil
 }

@@ -316,7 +316,7 @@ func TestCreateRunIsAtomic(t *testing.T) {
 	if _, _, err := s.CreateRun(ctx, store.CreateRunParams{DefinitionID: defID, IdempotencyKey: "k"}); err == nil {
 		t.Fatal("CreateRun of a corrupt definition succeeded")
 	}
-	for _, table := range []string{"workflow_runs", "tasks", "task_dependencies"} {
+	for _, table := range []string{"workflow_runs", "tasks", "task_dependencies", "outbox"} {
 		if n := count(t, pool, table); n != 0 {
 			t.Errorf("%s has %d rows after a failed CreateRun, want 0", table, n)
 		}

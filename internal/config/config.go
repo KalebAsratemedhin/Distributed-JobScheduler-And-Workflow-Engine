@@ -54,6 +54,15 @@ type Config struct {
 	// schedules. It bounds how late an on-time fire can be.
 	ScheduleInterval time.Duration
 
+	// WebhookURL is where the outbox relay POSTs events. Empty disables
+	// the relay: events still accumulate in the outbox table, and are
+	// delivered once a URL is configured.
+	WebhookURL string
+
+	// OutboxPollInterval is how long the relay waits after finding no
+	// event due.
+	OutboxPollInterval time.Duration
+
 	// LogLevel is one of debug, info, warn, error.
 	LogLevel string
 }
@@ -63,17 +72,19 @@ func Load() (Config, error) {
 	var errs []error
 
 	cfg := Config{
-		DatabaseURL:       getString("DATABASE_URL", ""),
-		NodeID:            getString("NODE_ID", defaultNodeID()),
-		HTTPPort:          getInt("HTTP_PORT", 8080, &errs),
-		LeaseDuration:     getDuration("LEASE_DURATION", 30*time.Second, &errs),
-		HeartbeatInterval: getDuration("HEARTBEAT_INTERVAL", 10*time.Second, &errs),
-		PollInterval:      getDuration("POLL_INTERVAL", 500*time.Millisecond, &errs),
-		WorkerConcurrency: getInt("WORKER_CONCURRENCY", 4, &errs),
-		ShutdownGrace:     getDuration("SHUTDOWN_GRACE", 20*time.Second, &errs),
-		ReaperInterval:    getDuration("REAPER_INTERVAL", 5*time.Second, &errs),
-		ScheduleInterval:  getDuration("SCHEDULE_INTERVAL", time.Second, &errs),
-		LogLevel:          getString("LOG_LEVEL", "info"),
+		DatabaseURL:        getString("DATABASE_URL", ""),
+		NodeID:             getString("NODE_ID", defaultNodeID()),
+		HTTPPort:           getInt("HTTP_PORT", 8080, &errs),
+		LeaseDuration:      getDuration("LEASE_DURATION", 30*time.Second, &errs),
+		HeartbeatInterval:  getDuration("HEARTBEAT_INTERVAL", 10*time.Second, &errs),
+		PollInterval:       getDuration("POLL_INTERVAL", 500*time.Millisecond, &errs),
+		WorkerConcurrency:  getInt("WORKER_CONCURRENCY", 4, &errs),
+		ShutdownGrace:      getDuration("SHUTDOWN_GRACE", 20*time.Second, &errs),
+		ReaperInterval:     getDuration("REAPER_INTERVAL", 5*time.Second, &errs),
+		ScheduleInterval:   getDuration("SCHEDULE_INTERVAL", time.Second, &errs),
+		WebhookURL:         getString("WEBHOOK_URL", ""),
+		OutboxPollInterval: getDuration("OUTBOX_POLL_INTERVAL", time.Second, &errs),
+		LogLevel:           getString("LOG_LEVEL", "info"),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -81,6 +92,11 @@ func Load() (Config, error) {
 	}
 	if cfg.WorkerConcurrency < 1 {
 		errs = append(errs, fmt.Errorf("WORKER_CONCURRENCY must be >= 1, got %d", cfg.WorkerConcurrency))
+	}
+	if cfg.WebhookURL != "" {
+		if u, err := url.Parse(cfg.WebhookURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("WEBHOOK_URL: %q is not an http(s) URL", cfg.WebhookURL))
+		}
 	}
 	if _, err := parseLevel(cfg.LogLevel); err != nil {
 		errs = append(errs, err)
@@ -110,6 +126,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("shutdown_grace", c.ShutdownGrace.String()),
 		slog.String("reaper_interval", c.ReaperInterval.String()),
 		slog.String("schedule_interval", c.ScheduleInterval.String()),
+		slog.String("webhook_url", redactURL(c.WebhookURL)),
+		slog.String("outbox_poll_interval", c.OutboxPollInterval.String()),
 		slog.String("log_level", c.LogLevel),
 	)
 }
