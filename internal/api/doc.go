@@ -3,8 +3,14 @@
 //
 //	POST /workflows                 create a definition (next version of its name)
 //	POST /workflows/{name}/runs     start a run of the latest version
-//	GET  /runs/{id}                 run, tasks and their states
+//	GET  /runs/{id}                 run, tasks, edges and every attempt (the DAG view)
+//	GET  /runs?state=&limit=&cursor= runs, newest first, keyset-paginated
+//	GET  /cluster                   leader + epoch, live nodes, queue depth
+//	POST /tasks/{id}/retry          re-drive a FAILED task (T10)
 //	GET  /healthz                   200 if the database answers, else 503
+//	GET  /metrics                   Prometheus metrics (when Options.Registry is set)
+//	GET  /ui/                       the dashboard (when Options.UI is set; / redirects here)
+//	*    /demo/...                  proxied to the demo control service (when Options.DemoURL is set)
 //
 // Every error has the same shape:
 //

@@ -92,6 +92,8 @@ type RelayConfig struct {
 	// internal/retry). Only the delays are used: an event is never given
 	// up on. Default 1s doubling to 1m.
 	Backoff retry.Policy
+	// Metrics receives delivery counters. nil: kept unexported.
+	Metrics *Metrics
 }
 
 // Relay delivers outbox events through a Sender.
@@ -112,6 +114,9 @@ func NewRelay(s RelayStore, sender Sender, cfg RelayConfig, log *slog.Logger) *R
 	}
 	if cfg.Backoff.BaseDelay <= 0 {
 		cfg.Backoff = retry.Policy{BaseDelay: time.Second, MaxDelay: time.Minute}
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NewMetrics(nil)
 	}
 	return &Relay{store: s, sender: sender, cfg: cfg, log: log.With("component", "outbox-relay")}
 }
@@ -152,9 +157,11 @@ func (r *Relay) DeliverOne(ctx context.Context) bool {
 	case !d.Found:
 		return false
 	case d.Err != nil:
+		r.cfg.Metrics.failed.WithLabelValues(d.Event.Type).Inc()
 		r.log.Warn("event not delivered, will retry", "event_id", d.Event.ID, "type", d.Event.Type,
 			"attempt", d.Event.Attempt, "retry_at", d.RetryAt, "error", d.Err)
 	default:
+		r.cfg.Metrics.delivered.WithLabelValues(d.Event.Type).Inc()
 		r.log.Debug("event delivered", "event_id", d.Event.ID, "type", d.Event.Type, "attempt", d.Event.Attempt)
 	}
 	return true

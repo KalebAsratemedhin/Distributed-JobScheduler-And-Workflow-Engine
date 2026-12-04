@@ -33,6 +33,11 @@ type ClaimedTask struct {
 
 	LeaseExpiresAt time.Time
 
+	// QueueWait is how long the task was claimable before this claim took
+	// it: now() - greatest(ready_at, run_after), by the database clock. For
+	// the task_queue_wait_seconds metric only.
+	QueueWait time.Duration
+
 	// ParentOutputs maps each parent's name to its output (nil if it had
 	// none). Parents are all SUCCEEDED, or this task couldn't be claimed.
 	ParentOutputs map[string]json.RawMessage
@@ -105,7 +110,8 @@ func (s *Store) Claim(ctx context.Context, workerID string, limit int, lease tim
 				WHERE t.id = picked.id
 				RETURNING t.id, t.run_id, t.name, t.task_type, t.input, t.idempotency_key,
 				          t.current_attempt_id, t.attempt_count, t.max_attempts, t.timeout,
-				          t.lease_expires_at
+				          t.lease_expires_at,
+				          greatest(now() - greatest(t.ready_at, t.run_after), '0'::interval) AS queue_wait
 			),
 			attempts AS (
 				INSERT INTO task_attempts (id, task_id, attempt_number, worker_id)
@@ -115,7 +121,7 @@ func (s *Store) Claim(ctx context.Context, workerID string, limit int, lease tim
 				FROM claimed c
 			)
 			SELECT id, run_id, name, task_type, input, idempotency_key,
-			       current_attempt_id, attempt_count, max_attempts, timeout, lease_expires_at
+			       current_attempt_id, attempt_count, max_attempts, timeout, lease_expires_at, queue_wait
 			FROM claimed`,
 			limit, workerID, lease)
 		if err != nil {
@@ -124,7 +130,7 @@ func (s *Store) Claim(ctx context.Context, workerID string, limit int, lease tim
 		claimed, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ClaimedTask, error) {
 			var c ClaimedTask
 			err := row.Scan(&c.ID, &c.RunID, &c.Name, &c.Type, &c.Input, &c.IdempotencyKey,
-				&c.AttemptID, &c.Attempt, &c.MaxAttempts, &c.Timeout, &c.LeaseExpiresAt)
+				&c.AttemptID, &c.Attempt, &c.MaxAttempts, &c.Timeout, &c.LeaseExpiresAt, &c.QueueWait)
 			return c, err
 		})
 		if err != nil {
@@ -244,6 +250,8 @@ func (s *Store) Complete(ctx context.Context, taskID, attemptID uuid.UUID, outpu
 		// RETURNING sees the new values, so it reports which children this
 		// decrement promoted.
 		//
+		// ready_at records the promotion time, for the queue-wait metric.
+		//
 		// run_after is left alone (it is still the run's creation time), so
 		// claims order promoted tasks oldest run first. Setting it to now()
 		// would also make the task briefly unclaimable if the DB host's wall
@@ -251,7 +259,8 @@ func (s *Store) Complete(ctx context.Context, taskID, attemptID uuid.UUID, outpu
 		rows, err := tx.Query(ctx, `
 			UPDATE tasks c
 			SET pending_parents = c.pending_parents - 1,
-			    state = CASE WHEN c.state = 'PENDING' AND c.pending_parents = 1 THEN 'RUNNABLE' ELSE c.state END
+			    state = CASE WHEN c.state = 'PENDING' AND c.pending_parents = 1 THEN 'RUNNABLE' ELSE c.state END,
+			    ready_at = CASE WHEN c.state = 'PENDING' AND c.pending_parents = 1 THEN now() ELSE c.ready_at END
 			FROM task_dependencies d
 			WHERE d.parent_task_id = $1
 			  AND c.id = d.child_task_id

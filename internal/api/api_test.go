@@ -27,6 +27,14 @@ type fakeStore struct {
 	schedules map[string]store.Schedule
 	pingErr   error
 	failAll   error // returned by every write, to test 500s
+
+	// dashboard (dashboard_test.go)
+	listRuns   []store.RunSummary
+	listNext   *store.RunCursor
+	lastList   store.ListRunsParams
+	leader     *store.LeaderLease
+	nodes      []store.NodeStatus
+	redriveErr error
 }
 
 func newFake() *fakeStore {
@@ -106,7 +114,7 @@ func errCode(body map[string]any) string {
 }
 
 func newServer(f *fakeStore) http.Handler {
-	return New(f, slog.New(slog.DiscardHandler)).Handler()
+	return New(f, slog.New(slog.DiscardHandler), Options{}).Handler()
 }
 
 const validWorkflow = `{"name":"etl","tasks":[{"name":"a","type":"echo","timeout":"5s"},{"name":"b","type":"echo","timeout":"5s","depends_on":["a"]}]}`

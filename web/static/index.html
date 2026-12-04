@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workflow Engine</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="#/runs">Workflow Engine</a>
+    <nav>
+      <a href="#/runs" data-nav="runs">Runs</a>
+      <a href="#/cluster" data-nav="cluster">Cluster</a>
+      <a href="#/demo" data-nav="demo" id="demo-nav" hidden>Demo</a>
+    </nav>
+    <label class="live" title="Show fault-injection controls (needs `make demo`)">
+      <input type="checkbox" id="demo-toggle"> Demo
+    </label>
+    <label class="live" title="Poll the API every 1.5s">
+      <input type="checkbox" id="live" checked> Live
+      <span id="status-dot" class="dot"></span>
+    </label>
+  </header>
+  <main id="view"></main>
+  <div id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

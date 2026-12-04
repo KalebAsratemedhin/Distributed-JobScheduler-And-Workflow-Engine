@@ -1,0 +1,11 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (mounted from
+# deploy/grafana/dashboards). Edit the JSON in the repo, not in the UI:
+# allowUiUpdates is off so the committed file stays the source of truth.
+apiVersion: 1
+providers:
+  - name: engine
+    folder: Workflow Engine
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

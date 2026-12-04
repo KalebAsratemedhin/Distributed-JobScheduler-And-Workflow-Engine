@@ -26,6 +26,10 @@ x-engine: &engine
     WEBHOOK_URL: http://webhook-sink:8090/events
     OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-1s}
     LOG_LEVEL: ${LOG_LEVEL:-info}
+    # Workers and schedulers serve /metrics here (inside the network only;
+    # Prometheus finds the replicas through DNS). The API serves /metrics on
+    # its own port.
+    METRICS_PORT: "9090"
     # NODE_ID is left unset: each process defaults to <container id>-<random>.
 
 services:
@@ -55,12 +59,16 @@ services:
       postgres:
         condition: service_healthy
 
+  # Also serves the dashboard UI (localhost:8080/ui/) and /metrics.
   api:
     <<: *engine
     command: ["api"]
     environment:
       <<: *engine-env
       HTTP_PORT: "8080"
+      # /demo/ is proxied here. The service exists only with `make demo`;
+      # otherwise the dashboard's demo mode says so.
+      DEMO_URL: http://demo:8095
     ports:
       - "${API_PORT:-8080}:8080"
 
@@ -94,6 +102,58 @@ services:
       SINK_FAIL_RATE: ${SINK_FAIL_RATE:-0}
     ports:
       - "${SINK_PORT:-8090}:8090"
+
+  # Demo control (dashboard demo mode): kills/pauses worker and scheduler
+  # containers, searches logs, reads the ledger. Only with `make demo`
+  # (profile "demo"): it mounts the Docker socket, which is root on the
+  # host, so it runs as root and must never run outside a local demo.
+  demo:
+    <<: *engine
+    command: ["demo"]
+    profiles: ["demo"]
+    user: "0:0"
+    environment:
+      <<: *engine-env
+      HTTP_PORT: "8095"
+      COMPOSE_PROJECT: workflow-engine
+      GRAFANA_PORT: ${GRAFANA_PORT:-3000}
+      PROMETHEUS_PORT: ${PROMETHEUS_PORT:-9090}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  # --- Observability (Phase 5) ---
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    restart: unless-stopped
+
+  # Fully provisioned: datasource and dashboard come from deploy/grafana,
+  # anonymous access is on and the login form is off. Open
+  # localhost:3000 and the engine dashboard is the home page.
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/engine.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
 
 volumes:
   pgdata:

@@ -4,23 +4,28 @@ export
 
 COMPOSE := docker compose -f deploy/docker-compose.yml --env-file .env
 GOOSE   := GOOSE_DRIVER=postgres GOOSE_DBSTRING="$(DATABASE_URL)" GOOSE_MIGRATION_DIR=migrations go tool goose
-BINS    := api scheduler worker migrate chaos webhook-sink
+BINS    := api scheduler worker migrate chaos webhook-sink demo
 
 .DEFAULT_GOAL := help
-.PHONY: help up db down ps logs psql run-api run-worker run-scheduler run-sink migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
+.PHONY: demo grafana-dashboard help up db down ps logs psql run-api run-worker run-scheduler run-sink migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
 
 ## --- Cluster (Docker Compose) ---
-up: ## Build and start the whole cluster: postgres, migrate, api, scheduler, workers
+up: ## Build and start the whole cluster: postgres, migrate, api, scheduler, workers, prometheus, grafana
 	$(COMPOSE) up -d --build
+	@echo "dashboard: http://localhost:$(or $(API_PORT),8080)/ui/   grafana: http://localhost:$(or $(GRAFANA_PORT),3000)   prometheus: http://localhost:$(or $(PROMETHEUS_PORT),9090)"
 
 db: ## Start only Postgres and wait until healthy (for running binaries with go run)
 	$(COMPOSE) up -d --wait postgres
 
-down: ## Stop and remove containers (keeps data volume)
-	$(COMPOSE) down
+demo: ## Start the cluster for a live demo: short timings (deploy/demo.env) + demo control service
+	$(COMPOSE) --env-file deploy/demo.env --profile demo up -d --build
+	@echo "dashboard: http://localhost:$(or $(API_PORT),8080)/ui/  (switch on Demo in the header)   grafana: http://localhost:$(or $(GRAFANA_PORT),3000)"
+
+down: ## Stop and remove containers, demo service included (keeps data volume)
+	$(COMPOSE) --profile demo down
 
 ps: ## Show cluster containers
 	$(COMPOSE) ps
@@ -75,3 +80,6 @@ lint: ## Run go vet and staticcheck
 
 fmt: ## Format all Go code
 	gofmt -w .
+
+grafana-dashboard: ## Regenerate deploy/grafana/dashboards/engine.json from its script
+	python3 deploy/grafana/scripts/gen_dashboard.py

@@ -29,6 +29,8 @@ type ReaperConfig struct {
 	// BatchSize caps the tasks reaped per query. A sweep repeats full
 	// batches until a short one, so a backlog drains within one sweep.
 	BatchSize int
+	// Metrics receives reap counters. nil: kept unexported.
+	Metrics *Metrics
 }
 
 // Reaper periodically takes back tasks whose worker is gone (expired
@@ -49,6 +51,9 @@ type Reaper struct {
 func NewReaper(s ReaperStore, cfg ReaperConfig, log *slog.Logger) *Reaper {
 	if cfg.BatchSize < 1 {
 		cfg.BatchSize = 100
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NewMetrics(nil)
 	}
 	return &Reaper{store: s, cfg: cfg, log: log}
 }
@@ -77,31 +82,34 @@ func (r *Reaper) Run(ctx context.Context, f store.Fence) error {
 // Sweep runs one pass of both reapers under fence f and returns how many
 // tasks it took back.
 func (r *Reaper) Sweep(ctx context.Context, f store.Fence) int {
-	n := r.drain(ctx, "lease expiry", func(ctx context.Context) ([]store.Reaped, error) {
+	log := r.log.With("epoch", f.Epoch)
+	n := r.drain(ctx, log, "lease expiry", func(ctx context.Context) ([]store.Reaped, error) {
 		return r.store.ReapExpiredLeases(ctx, f, r.cfg.BatchSize)
 	})
-	n += r.drain(ctx, "timeout backstop", func(ctx context.Context) ([]store.Reaped, error) {
+	n += r.drain(ctx, log, "timeout backstop", func(ctx context.Context) ([]store.Reaped, error) {
 		return r.store.ReapTimedOut(ctx, f, r.cfg.TimeoutGrace, r.cfg.BatchSize)
 	})
 	return n
 }
 
 // drain repeats reap while it returns full batches.
-func (r *Reaper) drain(ctx context.Context, what string, reap func(context.Context) ([]store.Reaped, error)) int {
+func (r *Reaper) drain(ctx context.Context, log *slog.Logger, what string, reap func(context.Context) ([]store.Reaped, error)) int {
 	total := 0
 	for ctx.Err() == nil {
 		reaped, err := reap(ctx)
 		for _, t := range reaped {
-			r.logReaped(t)
+			logReaped(log, t)
+			r.cfg.Metrics.reapedTask(t)
 		}
 		total += len(reaped)
 		if err != nil {
 			switch {
 			case ctx.Err() != nil:
 			case errors.Is(err, store.ErrNotLeader):
-				r.log.Warn("reaper fenced out: no longer leader", "sweep", what, "error", err)
+				r.cfg.Metrics.fenceError(err)
+				log.Warn("reaper fenced out: no longer leader", "sweep", what, "error", err)
 			default:
-				r.log.Error("reaper sweep failed", "sweep", what, "error", err)
+				log.Error("reaper sweep failed", "sweep", what, "error", err)
 			}
 			break
 		}
@@ -112,7 +120,7 @@ func (r *Reaper) drain(ctx context.Context, what string, reap func(context.Conte
 	return total
 }
 
-func (r *Reaper) logReaped(t store.Reaped) {
+func logReaped(log *slog.Logger, t store.Reaped) {
 	attrs := []any{
 		"reason", t.Reason, "run_id", t.RunID, "task", t.Name, "task_id", t.TaskID,
 		"attempt_id", t.AttemptID, "worker_id", t.WorkerID, "state", t.Outcome.State,
@@ -126,5 +134,5 @@ func (r *Reaper) logReaped(t store.Reaped) {
 	if t.Outcome.RunState != "" {
 		attrs = append(attrs, "run_state", t.Outcome.RunState)
 	}
-	r.log.Warn("reaped task", attrs...)
+	log.Warn("reaped task", attrs...)
 }

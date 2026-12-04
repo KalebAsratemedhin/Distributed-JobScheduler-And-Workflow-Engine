@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -66,4 +67,52 @@ func (l *Ledger) Append(ctx context.Context, e Entry) (inserted bool, err error)
 		return false, fmt.Errorf("ledger: append: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// TaskSummary is what one task (task_key "<run_id>:<name>") wrote to the
+// ledger.
+type TaskSummary struct {
+	TaskKey string
+	Account string
+	// Rows is how many rows the task wrote: 1 is effectively-once, more is
+	// a duplicated side effect.
+	Rows      int
+	Total     int64 // sum of amounts, minor units
+	Attempts  []int // attempt numbers that wrote a row
+	LastWrite time.Time
+}
+
+// Summaries groups ledger rows by writing task, most recent first. With a
+// non-empty runID, only that run's tasks; otherwise the latest limit tasks.
+// For the demo UI: it shows a duplicated write as Rows > 1.
+func (l *Ledger) Summaries(ctx context.Context, runID string, limit int) ([]TaskSummary, error) {
+	var prefix any // NULL: every task
+	if runID != "" {
+		prefix = runID + ":%"
+	}
+	rows, err := l.pool.Query(ctx, `
+		SELECT task_key, min(account), count(*), sum(amount),
+		       array_agg(attempt ORDER BY attempt), max(written_at)
+		FROM ledger
+		WHERE $1::text IS NULL OR task_key LIKE $1
+		GROUP BY task_key
+		ORDER BY max(written_at) DESC
+		LIMIT $2`, prefix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("ledger summaries: %w", err)
+	}
+	defer rows.Close()
+	var out []TaskSummary
+	for rows.Next() {
+		var s TaskSummary
+		var attempts []int32
+		if err := rows.Scan(&s.TaskKey, &s.Account, &s.Rows, &s.Total, &attempts, &s.LastWrite); err != nil {
+			return nil, fmt.Errorf("ledger summaries: %w", err)
+		}
+		for _, a := range attempts {
+			s.Attempts = append(s.Attempts, int(a))
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }

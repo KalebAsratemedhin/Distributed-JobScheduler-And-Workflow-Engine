@@ -30,6 +30,8 @@ type FirerConfig struct {
 	// BatchSize caps the schedules looked at per DueSchedules query.
 	// Below 1: 100.
 	BatchSize int
+	// Metrics receives fire counters. nil: kept unexported.
+	Metrics *Metrics
 }
 
 // maxRoundsPerSchedule bounds how many capped batches one schedule may fire
@@ -52,6 +54,9 @@ func NewFirer(s FirerStore, cfg FirerConfig, log *slog.Logger) *Firer {
 	}
 	if cfg.BatchSize < 1 {
 		cfg.BatchSize = 100
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NewMetrics(nil)
 	}
 	return &Firer{store: s, cfg: cfg, log: log}
 }
@@ -90,6 +95,7 @@ func (fr *Firer) Tick(ctx context.Context, f store.Fence) int {
 			return fired
 		}
 		if errors.Is(err, store.ErrNotLeader) {
+			fr.cfg.Metrics.fenceError(err)
 			// The term is over: every other schedule would be fenced out
 			// the same way.
 			fr.log.Warn("cron fenced out: no longer leader", "error", err)
@@ -112,6 +118,7 @@ func (fr *Firer) fire(ctx context.Context, f store.Fence, id uuid.UUID) (int, er
 			return fired, err
 		}
 		fr.logResult(res, f.Epoch)
+		fr.cfg.Metrics.fired(res)
 		fired += len(res.Fired)
 		if !res.More {
 			break

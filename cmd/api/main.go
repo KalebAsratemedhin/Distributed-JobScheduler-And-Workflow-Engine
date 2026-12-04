@@ -14,7 +14,10 @@ import (
 
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/api"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/config"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/observability"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/scheduler"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/store"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/web"
 )
 
 // shutdownTimeout bounds how long in-flight requests get to finish after
@@ -33,9 +36,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.SlogLevel()})).
-		With("component", "api", "node_id", cfg.NodeID)
-	slog.SetDefault(logger)
+	logger := observability.NewLogger(os.Stdout, "api", cfg.NodeID, cfg.SlogLevel())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -45,10 +46,26 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
+	s := store.New(pool)
+
+	// The API is the one process that exports the cluster-wide queue
+	// gauges (it runs as a single replica; see QueueCollector).
+	reg := observability.NewRegistry()
+	reg.MustRegister(observability.NewQueueCollector(s))
 
 	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.HTTPPort),
-		Handler: api.New(store.New(pool), logger).Handler(),
+		Addr: fmt.Sprintf(":%d", cfg.HTTPPort),
+		Handler: api.New(s, logger, api.Options{
+			Registry:    reg,
+			UI:          web.FS(),
+			LeaderLease: scheduler.SchedulerLease,
+			// Workers and schedulers report presence every heartbeat
+			// interval: three missed reports and the node shows as lost.
+			NodeStaleAfter: 3 * cfg.HeartbeatInterval,
+			// Set by compose; the demo service itself runs only with
+			// `make demo`.
+			DemoURL: os.Getenv("DEMO_URL"),
+		}).Handler(),
 		// Without these, a slow or idle client can hold a connection (and
 		// a goroutine) forever.
 		ReadHeaderTimeout: 5 * time.Second,

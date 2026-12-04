@@ -23,7 +23,7 @@ import (
 // a different request is a 409.
 func TestCreateRunIdempotencyKeyConcurrent(t *testing.T) {
 	pool := testdb.New(t)
-	srv := httptest.NewServer(api.New(store.New(pool), slog.New(slog.DiscardHandler)).Handler())
+	srv := httptest.NewServer(api.New(store.New(pool), slog.New(slog.DiscardHandler), api.Options{}).Handler())
 	defer srv.Close()
 
 	post := func(path, body, key string) (int, map[string]any) {

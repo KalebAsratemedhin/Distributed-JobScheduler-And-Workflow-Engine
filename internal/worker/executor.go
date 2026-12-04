@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/observability"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/retry"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/store"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/task"
@@ -48,10 +49,14 @@ type Config struct {
 	// for in-flight tasks to finish on their own before cancelling them
 	// (they are then released, T9). Zero cancels them immediately.
 	ShutdownGrace time.Duration
+	// Metrics receives the executor's Prometheus metrics. nil: unexported
+	// metrics are kept internally.
+	Metrics *Metrics
 }
 
-// Stats are counters of the events worth alerting on. Phase 5 turns them
-// into Prometheus metrics.
+// Stats are counters of the events worth alerting on. They are also
+// exported as Prometheus metrics (Config.Metrics); Stats is the
+// in-process view, for tests and the shutdown log line.
 type Stats struct {
 	// LeasesLost counts tasks cancelled because this worker lost their
 	// lease: a heartbeat came back without them, or no heartbeat succeeded
@@ -101,8 +106,19 @@ func New(s Store, reg *task.Registry, cfg Config, log *slog.Logger) *Executor {
 		cfg.HeartbeatInterval = cfg.Lease / 3
 	}
 	cfg.ShutdownGrace = max(cfg.ShutdownGrace, 0)
+	if cfg.Metrics == nil {
+		cfg.Metrics = NewMetrics(nil)
+	}
+	cfg.Metrics.capacity.Set(float64(cfg.Concurrency))
 	return &Executor{store: s, reg: reg, cfg: cfg, log: log, inflight: newTracker()}
 }
+
+// InFlight returns how many tasks the executor holds right now, from claim
+// to result report.
+func (e *Executor) InFlight() int { return e.inflight.len() }
+
+// Concurrency returns the executor's concurrency limit.
+func (e *Executor) Concurrency() int { return e.cfg.Concurrency }
 
 // Stats returns a snapshot of the executor's counters.
 func (e *Executor) Stats() Stats {
@@ -177,17 +193,25 @@ func (e *Executor) claimLoop(ctx, work context.Context, wg *sync.WaitGroup) {
 		}
 		for _, c := range claimed {
 			slots <- struct{}{} // never blocks: we claimed at most free
+			e.cfg.Metrics.claimed.WithLabelValues(c.Type).Inc()
+			e.cfg.Metrics.queueWait.WithLabelValues(c.Type).Observe(c.QueueWait.Seconds())
 			tctx, cancel := context.WithCancelCause(work)
 			f := &inflight{
-				lease:     store.Lease{TaskID: c.ID, AttemptID: c.AttemptID},
-				log:       e.log.With("run_id", c.RunID, "task", c.Name, "task_id", c.ID, "type", c.Type, "attempt", c.Attempt, "attempt_id", c.AttemptID),
+				lease: store.Lease{TaskID: c.ID, AttemptID: c.AttemptID},
+				// The correlation fields (design-plan §4.17): grep any of
+				// them to follow this attempt through worker and scheduler
+				// (reaper) logs.
+				log: e.log.With("run_id", c.RunID, "task", c.Name, "task_id", c.ID, "type", c.Type,
+					"attempt", c.Attempt, "attempt_id", c.AttemptID, "worker_id", e.cfg.WorkerID),
 				cancel:    cancel,
 				leaseBase: sent,
 			}
 			e.inflight.add(f)
+			e.cfg.Metrics.inFlight.Inc()
 			wg.Go(func() {
 				defer func() {
 					e.inflight.remove(c.AttemptID)
+					e.cfg.Metrics.inFlight.Dec()
 					cancel(nil)
 					<-slots
 					select {
@@ -257,11 +281,13 @@ func (e *Executor) execute(tctx context.Context, c store.ClaimedTask, f *infligh
 			return e.store.Complete(rctx, c.ID, c.AttemptID, out)
 		})
 		e.logReport(log, "task succeeded", o, rerr, "elapsed", elapsed)
+		e.record(c.Type, elapsed, o, rerr)
 
 	case errors.Is(cause, ErrLeaseLost):
 		// Another worker owns the task now, or may by the time a report
 		// lands. Its fate is the reaper's and the new owner's to decide.
 		log.Warn("task abandoned: lease lost", "elapsed", elapsed, "error", err)
+		e.cfg.Metrics.attemptEnded(c.Type, statusLeaseLost, elapsed.Seconds())
 
 	case errors.Is(cause, ErrShuttingDown):
 		// The handler was cancelled by shutdown. That says nothing about
@@ -270,6 +296,7 @@ func (e *Executor) execute(tctx context.Context, c store.ClaimedTask, f *infligh
 			return store.Outcome{State: store.TaskRunnable}, e.store.Release(rctx, c.ID, c.AttemptID)
 		})
 		e.logReport(log, "task released (worker shutting down)", store.Outcome{State: store.TaskRunnable}, rerr, "elapsed", elapsed)
+		e.record(c.Type, elapsed, store.Outcome{State: store.TaskRunnable}, rerr)
 
 	default:
 		permanent := retry.IsPermanent(err)
@@ -281,7 +308,27 @@ func (e *Executor) execute(tctx context.Context, c store.ClaimedTask, f *infligh
 			msg = "task failed, will retry"
 		}
 		e.logReport(log, msg, o, rerr, "elapsed", elapsed, "error", err, "permanent", permanent)
+		e.record(c.Type, elapsed, o, rerr)
 	}
+}
+
+// record turns a result report into metrics.
+func (e *Executor) record(typ string, elapsed time.Duration, o store.Outcome, rerr error) {
+	status := statusReportFailed
+	switch {
+	case errors.Is(rerr, store.ErrLostOwnership):
+		status = statusRejected
+	case rerr != nil:
+	case o.State == store.TaskSucceeded:
+		status = statusSucceeded
+	case o.State == store.TaskFailed:
+		status = statusFailed
+	case o.State == store.TaskRetryWait:
+		status = statusRetry
+	case o.State == store.TaskRunnable:
+		status = statusReleased
+	}
+	e.cfg.Metrics.attemptEnded(typ, status, elapsed.Seconds())
 }
 
 // report runs one result transition, retrying transient errors (a database
@@ -343,7 +390,7 @@ func (e *Executor) invoke(ctx context.Context, c store.ClaimedTask, log *slog.Lo
 		ParentOutputs:  c.ParentOutputs,
 		Logger:         log,
 	}
-	out, err := call(tctx, h, t)
+	out, err := call(observability.WithLogger(tctx, log), h, t)
 
 	// A handler that hit its deadline may return any error (or wrap
 	// ctx.Err() without the cause). Make the timeout visible in the
@@ -386,6 +433,7 @@ func (e *Executor) logReport(log *slog.Logger, msg string, o store.Outcome, rerr
 		// (we were a zombie: paused or partitioned past the lease, and the
 		// reaper gave the task to someone else). Never fatal.
 		e.stats.zombieWritesRejected.Add(1)
+		e.cfg.Metrics.zombie.Inc()
 		log.Warn("result discarded: attempt no longer owns the task", append(attrs, "error", rerr)...)
 	case rerr != nil:
 		// The task stays RUNNING; once heartbeats stop for it its lease

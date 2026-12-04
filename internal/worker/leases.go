@@ -221,12 +221,14 @@ func (e *Executor) heartbeat(ctx context.Context) {
 			return
 		}
 		e.stats.heartbeatFailures.Add(1)
+		e.cfg.Metrics.hbFailures.Inc()
 		e.log.Warn("heartbeat failed; leases not renewed", "tasks", len(leases), "error", err)
 		return
 	}
 
 	for _, f := range e.inflight.renewed(leases, renewed, sent) {
 		e.stats.leasesLost.Add(1)
+		e.cfg.Metrics.leasesLost.Inc()
 		f.log.Warn("lease lost: the task was taken back from this worker; cancelling it")
 		f.cancel(ErrLeaseLost)
 	}
@@ -239,6 +241,7 @@ func (e *Executor) enforceDeadlines() {
 	running, reporting := e.inflight.expired(time.Now(), e.cfg.Lease)
 	for _, f := range running {
 		e.stats.leasesLost.Add(1)
+		e.cfg.Metrics.leasesLost.Inc()
 		f.log.Warn("no successful heartbeat for a whole lease; assuming the lease is lost and cancelling the task",
 			"lease", e.cfg.Lease)
 		f.cancel(ErrLeaseLost)

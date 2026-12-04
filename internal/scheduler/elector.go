@@ -55,6 +55,9 @@ type ElectorConfig struct {
 	// leader retries a renewal that failed with a database error.
 	// Zero means RenewInterval.
 	RetryInterval time.Duration
+	// Metrics receives is_leader, leader_epoch and term counters. nil:
+	// kept unexported.
+	Metrics *Metrics
 }
 
 // Elector runs leader election for one process (design-plan §4.6).
@@ -101,6 +104,9 @@ func NewElector(s ElectorStore, cfg ElectorConfig, onElected func(ctx context.Co
 	}
 	if onElected == nil {
 		onElected = func(context.Context, int64) {}
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = NewMetrics(nil)
 	}
 	return &Elector{
 		store:     s,
@@ -161,6 +167,7 @@ func (e *Elector) lead(ctx context.Context, epoch int64, sent time.Time) {
 	defer expiry.Stop()
 
 	e.setEpoch(epoch)
+	e.cfg.Metrics.elected(epoch)
 	log.Info("became leader")
 
 	done := make(chan struct{})
@@ -179,6 +186,7 @@ func (e *Elector) lead(ctx context.Context, epoch int64, sent time.Time) {
 	if errors.Is(cause, context.Canceled) && ctx.Err() != nil {
 		cause = ErrResigned
 	}
+	e.cfg.Metrics.termEnded(cause)
 	<-done
 	log.Warn("lost leadership", "reason", cause)
 

@@ -25,8 +25,14 @@ type Config struct {
 	// NodeID uniquely identifies this process in logs, leases and attempts.
 	NodeID string
 
-	// HTTPPort is the port for the API server and /metrics endpoints.
+	// HTTPPort is the port of the API server, which also serves /metrics.
 	HTTPPort int
+
+	// MetricsPort is the port of the /metrics server of processes without
+	// an HTTP server of their own (worker, scheduler). 0 (the default)
+	// disables it: several processes on one host would fight over a fixed
+	// port. Compose sets it, each container having its own address.
+	MetricsPort int
 
 	// LeaseDuration is how long a task or leadership lease is valid without renewal.
 	LeaseDuration time.Duration
@@ -75,6 +81,7 @@ func Load() (Config, error) {
 		DatabaseURL:        getString("DATABASE_URL", ""),
 		NodeID:             getString("NODE_ID", defaultNodeID()),
 		HTTPPort:           getInt("HTTP_PORT", 8080, &errs),
+		MetricsPort:        getInt("METRICS_PORT", 0, &errs),
 		LeaseDuration:      getDuration("LEASE_DURATION", 30*time.Second, &errs),
 		HeartbeatInterval:  getDuration("HEARTBEAT_INTERVAL", 10*time.Second, &errs),
 		PollInterval:       getDuration("POLL_INTERVAL", 500*time.Millisecond, &errs),
@@ -89,6 +96,9 @@ func Load() (Config, error) {
 
 	if cfg.DatabaseURL == "" {
 		errs = append(errs, fmt.Errorf("DATABASE_URL is required"))
+	}
+	if cfg.MetricsPort < 0 || cfg.MetricsPort > 65535 {
+		errs = append(errs, fmt.Errorf("METRICS_PORT must be 0..65535, got %d", cfg.MetricsPort))
 	}
 	if cfg.WorkerConcurrency < 1 {
 		errs = append(errs, fmt.Errorf("WORKER_CONCURRENCY must be >= 1, got %d", cfg.WorkerConcurrency))
@@ -119,6 +129,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("database_url", redactURL(c.DatabaseURL)),
 		slog.String("node_id", c.NodeID),
 		slog.Int("http_port", c.HTTPPort),
+		slog.Int("metrics_port", c.MetricsPort),
 		slog.String("lease_duration", c.LeaseDuration.String()),
 		slog.String("heartbeat_interval", c.HeartbeatInterval.String()),
 		slog.String("poll_interval", c.PollInterval.String()),

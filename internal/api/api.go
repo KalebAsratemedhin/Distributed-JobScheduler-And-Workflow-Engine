@@ -7,13 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/dag"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/observability"
+	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/scheduler"
 	"github.com/KalebAsratemedhin/Distributed-JobScheduler-And-Workflow-Engine/internal/store"
 )
 
@@ -28,6 +32,13 @@ type Store interface {
 	ListSchedules(ctx context.Context) ([]store.Schedule, error)
 	SetScheduleEnabled(ctx context.Context, name string, enabled bool) (store.Schedule, error)
 	Ping(ctx context.Context) error
+
+	// Dashboard (dashboard.go).
+	ListRuns(ctx context.Context, p store.ListRunsParams) ([]store.RunSummary, *store.RunCursor, error)
+	GetLeaderLease(ctx context.Context, name string) (store.LeaderLease, error)
+	ListNodes(ctx context.Context, staleAfter time.Duration) ([]store.NodeStatus, error)
+	GetQueueDepth(ctx context.Context) (store.QueueDepth, error)
+	RedriveTask(ctx context.Context, taskID uuid.UUID) (store.Redrive, error)
 }
 
 var _ Store = (*store.Store)(nil)
@@ -36,18 +47,50 @@ var _ Store = (*store.Store)(nil)
 // stops a client from making the server buffer arbitrary amounts of data.
 const maxBodyBytes = 1 << 20
 
+// Options configures the parts of the Server beyond the store. The zero
+// value works: no /metrics, no UI, defaults for the rest.
+type Options struct {
+	// Registry gets the HTTP metrics and is served at GET /metrics. nil:
+	// no /metrics endpoint.
+	Registry *prometheus.Registry
+	// UI is the dashboard's static files, served under /ui/. nil: no UI.
+	UI fs.FS
+	// LeaderLease is the leader_lease row GET /cluster reports. Default
+	// scheduler.SchedulerLease.
+	LeaderLease string
+	// NodeStaleAfter: GET /cluster reports a node not seen for this long as
+	// not alive. Default 30s (three heartbeat intervals at the defaults).
+	NodeStaleAfter time.Duration
+	// DemoURL is the demo control service (cmd/demo) that /demo/ is
+	// proxied to, e.g. http://demo:8095. Empty: /demo/ answers
+	// 404 demo_disabled.
+	DemoURL string
+}
+
 // Server serves the API.
 type Server struct {
-	store Store
-	log   *slog.Logger
+	store   Store
+	log     *slog.Logger
+	opts    Options
+	metrics *httpMetrics
 }
 
 // New returns a Server.
-func New(s Store, log *slog.Logger) *Server {
-	return &Server{store: s, log: log}
+func New(s Store, log *slog.Logger, opts Options) *Server {
+	if opts.LeaderLease == "" {
+		opts.LeaderLease = scheduler.SchedulerLease
+	}
+	if opts.NodeStaleAfter <= 0 {
+		opts.NodeStaleAfter = 30 * time.Second
+	}
+	var reg prometheus.Registerer
+	if opts.Registry != nil {
+		reg = opts.Registry
+	}
+	return &Server{store: s, log: log, opts: opts, metrics: newHTTPMetrics(reg)}
 }
 
-// Handler returns the API's routes, wrapped in request logging.
+// Handler returns the API's routes, wrapped in request logging and metrics.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /workflows", s.createWorkflow)
@@ -58,13 +101,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /schedules/{name}/enable", s.setScheduleEnabled(true))
 	mux.HandleFunc("POST /schedules/{name}/disable", s.setScheduleEnabled(false))
 	mux.HandleFunc("GET /healthz", s.healthz)
+
+	// Dashboard API (dashboard.go).
+	mux.HandleFunc("GET /runs", s.listRuns)
+	mux.HandleFunc("GET /cluster", s.cluster)
+	mux.HandleFunc("POST /tasks/{id}/retry", s.retryTask)
+
+	if s.opts.Registry != nil {
+		mux.Handle("GET /metrics", observability.MetricsHandler(s.opts.Registry))
+	}
+	mux.Handle("/demo/", s.demoProxy())
+	if s.opts.UI != nil {
+		mux.Handle("GET /ui/", http.StripPrefix("/ui/", http.FileServerFS(s.opts.UI)))
+		mux.Handle("GET /{$}", http.RedirectHandler("/ui/", http.StatusFound))
+	}
 	// Anything else: a JSON 404 instead of the mux's plain-text one. "/"
 	// matches every method, so a known path with the wrong method also
 	// lands here (404, not 405): the price of one error shape everywhere.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint", nil)
 	})
-	return s.logRequests(mux)
+	return s.logRequests(s.metrics.wrap(mux))
 }
 
 // --- handlers ---
@@ -183,9 +240,20 @@ type runResponse struct {
 	CreatedAt      time.Time       `json:"created_at"`
 	FinishedAt     *time.Time      `json:"finished_at"`
 	Tasks          []taskResponse  `json:"tasks,omitempty"`
+	// Edges and AsOf are set by GET /runs/{id} only. Edges repeats every
+	// task's depends_on as parent -> child pairs, so a client can draw the
+	// DAG without rebuilding them.
+	Edges []edgeResponse `json:"edges,omitempty"`
+	AsOf  *time.Time     `json:"as_of,omitempty"`
+}
+
+type edgeResponse struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 type taskResponse struct {
+	ID             uuid.UUID       `json:"id"`
 	Name           string          `json:"name"`
 	Type           string          `json:"type"`
 	State          store.TaskState `json:"state"`
@@ -198,6 +266,21 @@ type taskResponse struct {
 	RunAfter       time.Time       `json:"run_after"`
 	StartedAt      *time.Time      `json:"started_at"`
 	FinishedAt     *time.Time      `json:"finished_at"`
+	WorkerID       *string         `json:"worker_id"`
+	LeaseExpiresAt *time.Time      `json:"lease_expires_at"`
+	// AttemptHistory is every execution, oldest first (attempts is the
+	// count toward max_attempts, which a release or re-drive gives back).
+	AttemptHistory []attemptResp `json:"attempt_history"`
+}
+
+type attemptResp struct {
+	ID         uuid.UUID  `json:"id"`
+	Number     int        `json:"number"`
+	WorkerID   string     `json:"worker_id"`
+	State      string     `json:"state"`
+	Error      *string    `json:"error,omitempty"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at"`
 }
 
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
@@ -225,13 +308,26 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:      d.CreatedAt,
 		FinishedAt:     d.FinishedAt,
 		Tasks:          make([]taskResponse, len(d.Tasks)),
+		Edges:          []edgeResponse{},
+	}
+	if !d.AsOf.IsZero() {
+		resp.AsOf = &d.AsOf
 	}
 	for i, t := range d.Tasks {
+		attempts := make([]attemptResp, len(t.Attempts))
+		for j, a := range t.Attempts {
+			attempts[j] = attemptResp{ID: a.ID, Number: a.Number, WorkerID: a.WorkerID, State: a.State,
+				Error: a.Error, StartedAt: a.StartedAt, FinishedAt: a.FinishedAt}
+		}
 		resp.Tasks[i] = taskResponse{
-			Name: t.Name, Type: t.Type, State: t.State, DependsOn: t.DependsOn,
+			ID: t.ID, Name: t.Name, Type: t.Type, State: t.State, DependsOn: t.DependsOn,
 			PendingParents: t.PendingParents, Attempts: t.AttemptCount, MaxAttempts: t.MaxAttempts,
 			Output: t.Output, LastError: t.LastError,
 			RunAfter: t.RunAfter, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
+			WorkerID: t.WorkerID, LeaseExpiresAt: t.LeaseExpiresAt, AttemptHistory: attempts,
+		}
+		for _, p := range t.DependsOn {
+			resp.Edges = append(resp.Edges, edgeResponse{From: p, To: t.Name})
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -318,12 +414,19 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// logRequests logs every request. Successful reads are logged at debug:
+// the dashboard polls every couple of seconds and Prometheus scrapes, and
+// at info those lines would drown out the ones that matter.
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		s.log.Info("http request", "method", r.Method, "path", r.URL.Path,
+		level := slog.LevelInfo
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && rec.status < 400 {
+			level = slog.LevelDebug
+		}
+		s.log.Log(r.Context(), level, "http request", "method", r.Method, "path", r.URL.Path,
 			"status", rec.status, "duration", time.Since(start))
 	})
 }
