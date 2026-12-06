@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -96,5 +97,34 @@ func TestLogs(t *testing.T) {
 	lines, err := newWithHTTP(srv.URL, srv.Client()).Logs(context.Background(), "x", time.Now().Add(-time.Minute))
 	if err != nil || len(lines) != 2 || lines[1] != `{"msg":"b"}` {
 		t.Errorf("lines = %q, err %v", lines, err)
+	}
+}
+
+func TestNetworkConnectDisconnect(t *testing.T) {
+	var paths, bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		bodies = append(bodies, string(b))
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+	c := newWithHTTP(srv.URL, srv.Client())
+	ctx := context.Background()
+
+	if err := c.Disconnect(ctx, "p_default", "abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx, "p_default", "abc", "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if paths[0] != "POST /networks/p_default/disconnect" || paths[1] != "POST /networks/p_default/connect" {
+		t.Errorf("paths = %q", paths)
+	}
+	if !strings.Contains(bodies[0], `"Force":true`) || !strings.Contains(bodies[0], `"Container":"abc"`) {
+		t.Errorf("disconnect body = %s", bodies[0])
+	}
+	if !strings.Contains(bodies[1], `"Aliases":["worker"]`) {
+		t.Errorf("connect body = %s", bodies[1])
 	}
 }

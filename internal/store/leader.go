@@ -26,16 +26,24 @@ import (
 // ok is false when someone else holds a valid lease. Concurrent callers
 // are serialized by the row lock (or, before the row exists, the primary
 // key), so at most one of them wins.
+//
+// Every granted term is also appended to leader_terms in the same
+// statement, so the chaos checker can verify one holder per epoch.
 func (s *Store) AcquireLeadership(ctx context.Context, name, holder string, lease time.Duration) (epoch int64, ok bool, err error) {
 	err = s.pool.QueryRow(ctx, `
-		INSERT INTO leader_lease AS l (name, holder_id, epoch, expires_at, acquired_at)
-		VALUES ($1, $2, 1, now() + $3::interval, now())
-		ON CONFLICT (name) DO UPDATE
-		SET holder_id   = EXCLUDED.holder_id,
-		    epoch       = l.epoch + 1,
-		    expires_at  = EXCLUDED.expires_at,
-		    acquired_at = EXCLUDED.acquired_at
-		WHERE l.expires_at <= now() OR l.holder_id = EXCLUDED.holder_id
+		WITH granted AS (
+			INSERT INTO leader_lease AS l (name, holder_id, epoch, expires_at, acquired_at)
+			VALUES ($1, $2, 1, now() + $3::interval, now())
+			ON CONFLICT (name) DO UPDATE
+			SET holder_id   = EXCLUDED.holder_id,
+			    epoch       = l.epoch + 1,
+			    expires_at  = EXCLUDED.expires_at,
+			    acquired_at = EXCLUDED.acquired_at
+			WHERE l.expires_at <= now() OR l.holder_id = EXCLUDED.holder_id
+			RETURNING name, epoch, holder_id, acquired_at
+		)
+		INSERT INTO leader_terms (name, epoch, holder_id, acquired_at)
+		SELECT name, epoch, holder_id, acquired_at FROM granted
 		RETURNING epoch`,
 		name, holder, lease).Scan(&epoch)
 	if errors.Is(err, pgx.ErrNoRows) {

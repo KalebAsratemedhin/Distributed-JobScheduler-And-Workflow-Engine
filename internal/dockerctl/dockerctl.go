@@ -137,6 +137,31 @@ func (c *Client) Unpause(ctx context.Context, id string) error {
 	return c.action(ctx, id, "unpause", nil)
 }
 
+// Disconnect removes the container from network (a network partition: the
+// process keeps running but can reach nothing on that network, the
+// database included). Force also works on a paused or stopped container.
+func (c *Client) Disconnect(ctx context.Context, network, id string) error {
+	body := map[string]any{"Container": id, "Force": true}
+	if err := c.doBody(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/disconnect", body); err != nil {
+		return fmt.Errorf("disconnect %s from %s: %w", id, network, err)
+	}
+	return nil
+}
+
+// Connect attaches the container to network again. aliases are its DNS
+// names on that network; pass the compose service name so other services
+// (Prometheus) still resolve it after a partition heals.
+func (c *Client) Connect(ctx context.Context, network, id string, aliases ...string) error {
+	body := map[string]any{"Container": id}
+	if len(aliases) > 0 {
+		body["EndpointConfig"] = map[string]any{"Aliases": aliases}
+	}
+	if err := c.doBody(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/connect", body); err != nil {
+		return fmt.Errorf("connect %s to %s: %w", id, network, err)
+	}
+	return nil
+}
+
 func (c *Client) action(ctx context.Context, id, verb string, q url.Values) error {
 	path := "/containers/" + url.PathEscape(id) + "/" + verb
 	if len(q) > 0 {
@@ -226,6 +251,29 @@ func (c *Client) do(ctx context.Context, method, path string, out any) error {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// doBody sends a request with a JSON body and discards the response body.
+func (c *Client) doBody(ctx context.Context, method, path string, body any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := checkStatus(resp); err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
 }
 
 // checkStatus maps the daemon's answer to an error. 304 is "already in

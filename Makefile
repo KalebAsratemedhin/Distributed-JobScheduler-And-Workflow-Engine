@@ -7,7 +7,7 @@ GOOSE   := GOOSE_DRIVER=postgres GOOSE_DBSTRING="$(DATABASE_URL)" GOOSE_MIGRATIO
 BINS    := api scheduler worker migrate chaos webhook-sink demo
 
 .DEFAULT_GOAL := help
-.PHONY: demo grafana-dashboard help up db down ps logs psql run-api run-worker run-scheduler run-sink migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
+.PHONY: chaos chaos-up demo grafana-dashboard help up db down ps logs psql run-api run-worker run-scheduler run-sink migrate-up migrate-down migrate-status migrate-new build test test-integration lint fmt
 
 help: ## Show available targets
 	@grep -hE '^[a-zA-Z_-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -23,6 +23,21 @@ db: ## Start only Postgres and wait until healthy (for running binaries with go 
 demo: ## Start the cluster for a live demo: short timings (deploy/demo.env) + demo control service
 	$(COMPOSE) --env-file deploy/demo.env --profile demo up -d --build
 	@echo "dashboard: http://localhost:$(or $(API_PORT),8080)/ui/  (switch on Demo in the header)   grafana: http://localhost:$(or $(GRAFANA_PORT),3000)"
+
+## --- Chaos (Phase 6) ---
+# make chaos N=1000 SEED=42 DURATION=5m   (SEED empty: the tool picks one and prints it)
+N        ?= 200
+SEED     ?=
+DURATION ?= 2m
+CHAOS_ARGS ?=
+CHAOS_COMPOSE := $(COMPOSE) --env-file deploy/chaos.env
+
+chaos-up: ## Start the cluster with chaos timings (deploy/chaos.env)
+	$(CHAOS_COMPOSE) up -d --build
+
+chaos: chaos-up ## Run chaos: make chaos N=1000 SEED=42 DURATION=5m CHAOS_ARGS="-faults kill-worker,pause-leader"
+	set -a; . deploy/chaos.env; set +a; \
+	go run ./cmd/chaos -n $(N) -duration $(DURATION) $(if $(SEED),-seed $(SEED)) $(CHAOS_ARGS)
 
 down: ## Stop and remove containers, demo service included (keeps data volume)
 	$(COMPOSE) --profile demo down

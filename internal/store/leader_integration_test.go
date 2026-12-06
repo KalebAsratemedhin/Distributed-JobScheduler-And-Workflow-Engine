@@ -146,3 +146,35 @@ func TestLeaderConcurrentAcquireOneWinner(t *testing.T) {
 		expireLeaderLease(t, pool)
 	}
 }
+
+// Every granted term is witnessed in leader_terms (the chaos checker's
+// "one holder per epoch" reads it); a refused acquire records nothing.
+func TestLeaderTermsRecordEveryGrant(t *testing.T) {
+	pool := testdb.New(t)
+	s := store.New(pool)
+
+	acquire(t, s, "a")                   // epoch 1
+	acquire(t, s, "a")                   // re-acquire: epoch 2, same holder
+	if _, ok := acquire(t, s, "b"); ok { // refused: a's lease is valid
+		t.Fatal("b acquired a valid lease")
+	}
+	expireLeaderLease(t, pool)
+	acquire(t, s, "b") // epoch 3
+
+	rows, err := pool.Query(context.Background(),
+		`SELECT epoch || ':' || holder_id FROM leader_terms WHERE name = $1 ORDER BY epoch`, leaderName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s)
+	}
+	if fmt.Sprint(got) != "[1:a 2:a 3:b]" {
+		t.Errorf("leader_terms = %v, want [1:a 2:a 3:b]", got)
+	}
+}
