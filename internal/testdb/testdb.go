@@ -108,6 +108,6 @@ func withDatabase(t testing.TB, rawURL, db string) string {
 
 func randomHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b) // crypto/rand.Read never returns an error
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
