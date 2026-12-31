@@ -3,7 +3,7 @@
 
 > A workflow engine where users define workflows as DAGs of steps. The engine runs them across a cluster of workers, survives node crashes mid-run, retries failures with backoff, and guarantees each step's side effects happen **effectively once**.
 
-Think "mini Temporal / mini Airflow." The goal isn't feature parity. The goal is to show you understand **consensus, idempotency, failure modes, and observability**, the topics senior interviewers probe.
+Think "mini Temporal / mini Airflow." The goal isn't feature parity. The goal is to understanding of **consensus, idempotency, failure modes, and observability**,.
 
 ---
 
